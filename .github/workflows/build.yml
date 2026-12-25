@@ -1,1 +1,56 @@
+# Put this file in your repo at: .github/workflows/build.yml
+# Put build.gradle in the main folder of the repo.
+name: Build Legionary APK
 
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Get Gradle
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/gradle.zip" https://services.gradle.org/distributions/gradle-8.14.3-bin.zip
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+
+      - name: Build
+        shell: bash
+        run: |
+          {
+            set -e
+            # Gradle only reads "build.gradle", so accept a file that was uploaded under a similar name
+            if [ ! -f build.gradle ]; then
+              other=$(find . -maxdepth 1 -type f \( -iname 'gradle.build*' -o -iname 'build*gradle*' \) | head -n 1)
+              if [ -z "$other" ]; then echo "build.gradle is missing. Put it in the main folder of the repo."; exit 1; fi
+              mv "$other" build.gradle
+            fi
+            "$RUNNER_TEMP/gradle-8.14.3/bin/gradle" assembleRelease --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
+            cp build/outputs/apk/release/*.apk Legionary.apk
+          } 2>&1 | tee build-log.txt
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v7
+        with:
+          path: Legionary.apk
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload error log
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          path: build-log.txt
+          archive: false
