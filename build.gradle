@@ -1,0 +1,2033 @@
+// LEGIONARY - a Roman soldier on an empty baseplate, for testing player controls.
+// The whole game is in this file. The build writes the sources below into src/main, then makes the APK.
+//
+// TO CHANGE HOW HE HANDLES: edit the numbers in Tuning.java just below, commit, and let it build again.
+
+buildscript {
+    repositories { google(); mavenCentral() }
+    dependencies { classpath 'com.android.tools.build:gradle:8.13.2' }
+}
+apply plugin: 'com.android.application'
+repositories { google(); mavenCentral() }          // the Android plugin fetches its packaging tool from here
+
+def code = 'src/main/java/com/legionary/game/', res = 'src/main/res/', game = [:]
+
+// ======== PLAYER FEEL ========
+game[code + 'Tuning.java'] = '''\
+package com.legionary.game;
+
+/** How the soldier handles. Distances are metres, times are seconds. */
+final class Tuning {
+    static final float WALK_SPEED      = 1.6f;    // stick pushed half way
+    static final float JOG_SPEED       = 3.6f;    // stick pushed all the way
+    static final float SPRINT_SPEED    = 6.4f;
+    static final float GUARD_SPEED     = 1.5f;    // moving with the shield up
+    static final float ACCELERATION    = 22f;
+    static final float BRAKING         = 28f;
+    static final float AIR_CONTROL     = 7f;
+    static final float TURN_SPEED      = 12f;
+    static final float JUMP_SPEED      = 6.9f;    // bigger = higher jump
+    static final float GRAVITY         = 21f;
+    static final float ROLL_SPEED      = 6.2f;
+    static final float ROLL_TIME       = 0.62f;
+    static final float LOOK_SPEED      = 0.0065f; // camera turn for each dp dragged
+    static final float AUTO_TURN       = 0.5f;    // camera swing while running sideways, 0 = off
+    static final float CAMERA_DISTANCE = 4.3f;
+    static final float PLATE_SIZE      = 100f;    // width and length of the baseplate
+}
+'''
+
+// ======== input shared between the touch screen and the game ========
+game[code + 'Controls.java'] = '''\
+package com.legionary.game;
+
+/** Carries input from the touch screen (UI thread) to the game (drawing thread). */
+final class Controls {
+    /** One frame of input. */
+    static final class Frame {
+        float moveX, moveY, lookX, lookY, zoom = 1;
+        boolean attack, jump, roll, block, sprint, looking;
+    }
+
+    private final Frame now = new Frame();
+
+    synchronized void move(float x, float y) { now.moveX = x; now.moveY = y; }
+    synchronized void look(float dx, float dy) { now.lookX += dx; now.lookY += dy; }
+    synchronized void zoom(float by) { now.zoom *= by; }
+    synchronized void looking(boolean on) { now.looking = on; }
+    synchronized void block(boolean on) { now.block = on; }
+    synchronized void sprint(boolean on) { now.sprint = on; }
+    synchronized void attack() { now.attack = true; }
+    synchronized void jump() { now.jump = true; }
+    synchronized void roll() { now.roll = true; }
+
+    /** Copies the input for this frame, then clears the taps and drags so each one counts once. */
+    synchronized void read(Frame out) {
+        out.moveX = now.moveX; out.moveY = now.moveY;
+        out.lookX = now.lookX; out.lookY = now.lookY; out.zoom = now.zoom;
+        out.attack = now.attack; out.jump = now.jump; out.roll = now.roll;
+        out.block = now.block; out.sprint = now.sprint; out.looking = now.looking;
+        now.lookX = now.lookY = 0; now.zoom = 1;
+        now.attack = now.jump = now.roll = false;
+    }
+}
+'''
+
+// ======== touch controls ========
+game[code + 'Hud.java'] = '''\
+package com.legionary.game;
+
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.Rect;
+import android.graphics.RectF;
+import android.graphics.Typeface;
+import android.os.Build;
+import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.WindowInsets;
+import java.util.Arrays;
+
+/** Touch controls: stick on the left, buttons on the right, drag anywhere else to look around, pinch to zoom. */
+final class Hud extends View {
+    static final int ATTACK = 0, BLOCK = 1, JUMP = 2, ROLL = 3, SPRINT = 4, BUTTONS = 5;
+    private static final int NONE = -1, STICK = 10, LOOK = 11, FINGERS = 32;
+    private static final String[] NAME = {"ATTACK", "BLOCK", "JUMP", "ROLL", "SPRINT"};
+    private static final int DARK = 0x8C1E0F0C, BRONZE = 0xFFD9AE5C, CREAM = 0xFFF7ECD2, CRIMSON = 0xE0A51D1D, INK = 0xFF23282D;
+
+    private final Controls controls;
+    private final Game game;
+    private final float dp;
+    private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Path[] icon = new Path[BUTTONS];
+    final float[] bx = new float[BUTTONS], by = new float[BUTTONS], br = new float[BUTTONS];
+    private final int[] held = new int[BUTTONS], role = new int[FINGERS];
+    private final float[] lastX = new float[FINGERS], lastY = new float[FINGERS], downX = new float[FINGERS], downY = new float[FINGERS];
+    private final boolean[] dragging = new boolean[FINGERS];
+    float stickR, baseX, baseY;
+    private float restX, restY, knobX, knobY, pinch, unit;
+    private int stickFinger = NONE, safeLeft, safeRight, safeBottom;
+    private boolean sprint;
+    private final Runnable tick = this::invalidate;
+
+    Hud(Context context, Controls controls, Game game) {
+        super(context);
+        this.controls = controls;
+        this.game = game;
+        dp = context.getResources().getDisplayMetrics().density;
+        Arrays.fill(role, NONE);
+        drawIcons();
+    }
+
+    // ------------------------------------------------------------ layout
+    @Override
+    protected void onSizeChanged(int w, int h, int oldW, int oldH) { arrange(w, h); }
+
+    @Override
+    public WindowInsets onApplyWindowInsets(WindowInsets insets) {
+        if (Build.VERSION.SDK_INT >= 28 && insets.getDisplayCutout() != null) {      // keep clear of the camera hole
+            safeLeft = insets.getDisplayCutout().getSafeInsetLeft();
+            safeRight = insets.getDisplayCutout().getSafeInsetRight();
+            safeBottom = insets.getDisplayCutout().getSafeInsetBottom();
+            arrange(getWidth(), getHeight());
+            invalidate();
+        }
+        return super.onApplyWindowInsets(insets);
+    }
+
+    private void arrange(int w, int h) {
+        if (w == 0 || h == 0) return;
+        releaseAll();
+        unit = dp * Mat.clamp(Math.min(w, h) / dp / 380, .82f, 1.5f);
+        stickR = 58 * unit;
+        baseX = knobX = restX = safeLeft + 112 * unit;
+        baseY = knobY = restY = h - safeBottom - 104 * unit;
+        float cx = w - safeRight - 86 * unit, cy = h - safeBottom - 84 * unit;
+        bx[ATTACK] = cx; by[ATTACK] = cy; br[ATTACK] = 43 * unit;
+        int[] around = {JUMP, ROLL, BLOCK, SPRINT};
+        for (int i = 0; i < around.length; i++) {
+            float a = (float) Math.toRadians(86 + i * 36.5f);
+            bx[around[i]] = cx + Mat.cos(a) * 114 * unit;
+            by[around[i]] = cy - Mat.sin(a) * 114 * unit;
+            br[around[i]] = 30 * unit;
+        }
+        if (Build.VERSION.SDK_INT >= 29) {                    // thumbs near the edge should not trigger the back gesture
+            int edge = (int) (90 * dp), tall = (int) (200 * dp);
+            setSystemGestureExclusionRects(Arrays.asList(new Rect(0, h - tall, edge, h), new Rect(w - edge, h - tall, w, h)));
+        }
+    }
+
+    // ------------------------------------------------------------ touch
+    @Override
+    public boolean onTouchEvent(MotionEvent e) {
+        int i = e.getActionIndex();
+        switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+            case MotionEvent.ACTION_POINTER_DOWN:
+                press(e.getPointerId(i), e.getX(i), e.getY(i));
+                break;
+            case MotionEvent.ACTION_MOVE:
+                for (int k = 0; k < e.getPointerCount(); k++) drag(e.getPointerId(k), e.getX(k), e.getY(k));
+                pinch();
+                break;
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_POINTER_UP:
+                release(e.getPointerId(i));
+                break;
+            case MotionEvent.ACTION_CANCEL:
+                releaseAll();
+                break;
+            default:
+                break;
+        }
+        invalidate();
+        return true;
+    }
+
+    private void press(int id, float x, float y) {
+        if (id >= FINGERS) return;
+        lastX[id] = downX[id] = x;
+        lastY[id] = downY[id] = y;
+        dragging[id] = false;
+        int hit = NONE;
+        float best = 1.2f;
+        for (int b = 0; b < BUTTONS; b++) {
+            float d = Mat.len(x - bx[b], y - by[b]) / br[b];
+            if (d < best) { best = d; hit = b; }
+        }
+        if (hit != NONE) {
+            role[id] = hit;
+            held[hit]++;
+            performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            if (hit == ATTACK) controls.attack();
+            else if (hit == JUMP) controls.jump();
+            else if (hit == ROLL) controls.roll();
+            else if (hit == BLOCK) controls.block(true);
+            else controls.sprint(sprint = !sprint);
+        } else if (stickFinger == NONE && x < getWidth() * .45f) {
+            role[id] = STICK;
+            stickFinger = id;
+            baseX = Math.max(x, safeLeft + stickR);           // the stick appears under the thumb
+            baseY = Mat.clamp(y, stickR, getHeight() - safeBottom - stickR * .8f);
+            push(x, y);
+        } else {
+            role[id] = LOOK;
+            controls.looking(true);
+        }
+    }
+
+    private void drag(int id, float x, float y) {
+        if (id >= FINGERS || role[id] == NONE) return;
+        float dx = x - lastX[id], dy = y - lastY[id];
+        lastX[id] = x;
+        lastY[id] = y;
+        if (role[id] == STICK) {
+            push(x, y);
+        } else if (role[id] == LOOK) {
+            if (pinch == 0) controls.look(dx / dp, dy / dp);
+        } else if (dragging[id]) {                            // sliding off a held button also turns the camera
+            controls.look(dx / dp, dy / dp);
+        } else if (Mat.len(x - downX[id], y - downY[id]) > 12 * dp) {
+            dragging[id] = true;
+            controls.looking(true);
+        }
+    }
+
+    private void push(float x, float y) {
+        float dx = x - baseX, dy = y - baseY, d = Mat.len(dx, dy), far = stickR * 1.5f;
+        if (d > far) {                                        // the base follows a thumb that wanders off
+            baseX += dx * (1 - far / d);
+            baseY += dy * (1 - far / d);
+            dx = x - baseX; dy = y - baseY; d = far;
+        }
+        float k = d > stickR ? stickR / d : 1, power = Mat.clamp((d / stickR - .12f) / .88f, 0, 1);
+        knobX = baseX + dx * k;
+        knobY = baseY + dy * k;
+        controls.move(d < 1 ? 0 : dx / d * power, d < 1 ? 0 : -dy / d * power);
+    }
+
+    private void pinch() {
+        int a = NONE, b = NONE;
+        for (int i = 0; i < FINGERS; i++) if (role[i] == LOOK) { if (a == NONE) a = i; else b = i; }
+        if (b == NONE) { pinch = 0; return; }
+        float d = Math.max(20 * dp, Mat.len(lastX[a] - lastX[b], lastY[a] - lastY[b]));
+        if (pinch > 0) controls.zoom(pinch / d);
+        pinch = d;
+    }
+
+    private void release(int id) {
+        if (id >= FINGERS || role[id] == NONE) return;
+        int was = role[id];
+        role[id] = NONE;
+        dragging[id] = false;
+        if (was == STICK) {
+            stickFinger = NONE;
+            baseX = knobX = restX;
+            baseY = knobY = restY;
+            controls.move(0, 0);
+            controls.sprint(sprint = false);                  // letting go of the stick ends the sprint
+        } else if (was < BUTTONS) {
+            held[was]--;
+            if (was == BLOCK) controls.block(held[BLOCK] > 0);
+        }
+        pinch = 0;
+        boolean looking = false;
+        for (int i = 0; i < FINGERS; i++) looking |= role[i] == LOOK || dragging[i];
+        controls.looking(looking);
+    }
+
+    void releaseAll() { for (int i = 0; i < FINGERS; i++) release(i); }
+
+    // ------------------------------------------------------------ drawing
+    @Override
+    protected void onDraw(Canvas c) {
+        boolean on = stickFinger != NONE;
+        disc(c, baseX, baseY, stickR, on ? 0x66231512 : 0x40231512, on ? BRONZE : 0x99D9AE5C, 2.5f);
+        disc(c, knobX, knobY, stickR * .44f, on ? CRIMSON : 0xB08C1A1A, BRONZE, 2);
+
+        for (int b = 0; b < BUTTONS; b++) {
+            boolean lit = held[b] > 0 || b == SPRINT && sprint;
+            float r = br[b] * (held[b] > 0 ? .94f : 1);
+            disc(c, bx[b], by[b], r, lit ? CRIMSON : DARK, BRONZE, lit ? 3 : 2);
+            c.save();
+            c.translate(bx[b], by[b] - r * .13f);
+            c.scale(r * .46f, r * .46f);
+            if (b == ATTACK) c.rotate(45);
+            boolean solid = b == ATTACK || b == BLOCK;
+            paint.setStyle(solid ? Paint.Style.FILL : Paint.Style.STROKE);
+            paint.setStrokeWidth(.21f);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeJoin(Paint.Join.ROUND);
+            paint.setColor(CREAM);
+            c.drawPath(icon[b], paint);
+            c.restore();
+            text(c, NAME[b], bx[b], by[b] + r * .68f, b == ATTACK ? 9.5f : 8, CREAM, Paint.Align.CENTER);
+        }
+
+        Soldier man = game.man;                               // live numbers for testing
+        float left = safeLeft + 18 * unit;
+        text(c, man.state(), left, 30 * unit, 17, INK, Paint.Align.LEFT);
+        text(c, tenth(man.speed) + " m/s     height " + tenth(Math.max(0, man.y)) + " m     " + game.fps + " fps", left, 47 * unit, 11, INK, Paint.Align.LEFT);
+        removeCallbacks(tick);                                // keeps the numbers live without piling up redraws
+        postDelayed(tick, 100);
+    }
+
+    private static String tenth(float v) {
+        int t = Math.round(v * 10);
+        return t / 10 + "." + t % 10;
+    }
+
+    private void disc(Canvas c, float x, float y, float r, int fill, int ring, float width) {
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(fill);
+        c.drawCircle(x, y, r, paint);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(width * unit);
+        paint.setColor(ring);
+        c.drawCircle(x, y, r, paint);
+    }
+
+    private void text(Canvas c, String s, float x, float y, float size, int color, Paint.Align align) {
+        paint.setStyle(Paint.Style.FILL);
+        paint.setTypeface(Typeface.DEFAULT_BOLD);
+        paint.setTextAlign(align);
+        paint.setTextSize(size * unit);
+        paint.setColor(color);
+        c.drawText(s, x, y, paint);
+    }
+
+    /** Icons are drawn in a box from -1 to 1. */
+    private void drawIcons() {
+        for (int i = 0; i < BUTTONS; i++) icon[i] = new Path();
+        Path p = icon[ATTACK];                                // gladius
+        line(p, 0, -1.25f, .19f, -.92f, .15f, .30f, -.15f, .30f, -.19f, -.92f);
+        p.close();
+        p.addRoundRect(new RectF(-.44f, .32f, .44f, .50f), .08f, .08f, Path.Direction.CW);
+        p.addRect(-.10f, .48f, .10f, .92f, Path.Direction.CW);
+        p.addCircle(0, 1.02f, .17f, Path.Direction.CW);
+        p = icon[BLOCK];                                      // scutum
+        p.setFillType(Path.FillType.EVEN_ODD);
+        p.addRoundRect(new RectF(-.68f, -1, .68f, 1), .16f, .16f, Path.Direction.CW);
+        p.addRoundRect(new RectF(-.52f, -.84f, .52f, .84f), .08f, .08f, Path.Direction.CW);
+        p.addCircle(0, 0, .30f, Path.Direction.CW);
+        p.addRect(-.06f, -.84f, .06f, -.30f, Path.Direction.CW);
+        p.addRect(-.06f, .30f, .06f, .84f, Path.Direction.CW);
+        p.addRect(-.52f, -.06f, -.30f, .06f, Path.Direction.CW);
+        p.addRect(.30f, -.06f, .52f, .06f, Path.Direction.CW);
+        p = icon[JUMP];
+        line(p, -.72f, .02f, 0, -.70f, .72f, .02f);
+        line(p, -.72f, .72f, 0, 0, .72f, .72f);
+        p = icon[ROLL];
+        p.addArc(new RectF(-.74f, -.74f, .74f, .74f), 35, 285);
+        line(p, .62f, -1.02f, .567f, -.476f, .03f, -.55f);
+        p = icon[SPRINT];
+        line(p, -.78f, -.68f, -.08f, 0, -.78f, .68f);
+        line(p, .02f, -.68f, .72f, 0, .02f, .68f);
+    }
+
+    private static void line(Path p, float... xy) {
+        p.moveTo(xy[0], xy[1]);
+        for (int i = 2; i < xy.length; i += 2) p.lineTo(xy[i], xy[i + 1]);
+    }
+}
+'''
+
+// ======== player movement and animation ========
+game[code + 'Soldier.java'] = '''\
+package com.legionary.game;
+
+import static com.legionary.game.Mat.clamp;
+import static com.legionary.game.Mat.cos;
+import static com.legionary.game.Mat.ease;
+import static com.legionary.game.Mat.lerp;
+import static com.legionary.game.Mat.sin;
+import static com.legionary.game.Mat.toward;
+
+/** The player: turns input into movement and actions, then poses the body to match. */
+final class Soldier {
+    // Body parts. Limbs come in pairs: +0 is his left, +1 his right.
+    static final int PELVIS = 0, CHEST = 1, HEAD = 2, SWORD = 3, SHIELD = 4, ARM = 5, FOREARM = 7, PAD = 9, THIGH = 11, SHIN = 13, FOOT = 15, PARTS = 17;
+    final float[][] part = new float[PARTS][16];              // where each part is in the world this frame
+    final float[][] hip = {{.092f, -.05f, 0}, {-.092f, -.05f, 0}}, knee = new float[2][3];   // seen from the pelvis
+    float dragX, dragZ;
+
+    float x, y, z, vx, vy, vz, yaw, speed;
+    boolean grounded = true, guarding, sprinting;
+
+    private static final float HALF = Tuning.PLATE_SIZE / 2;
+    private float jumpAsk, swingAsk, rollAsk, offGround;      // recent presses, kept briefly so early taps still count
+    private float roll = -1, rollX, rollZ;
+    private int swing = -1;
+    private float swingT, swingYaw, time, phase, turnRate, squash, squashV;
+    private float wMove, wGuard, wAir, wRoll, leanIn;
+
+    // ------------------------------------------------------------ poses
+    // pelvis: x y z tip turn roll | chest: tip turn roll | sword: hand, blade direction, edge direction | shield: grip, front, up
+    private static final int PX = 0, PY = 1, PZ = 2, PP = 3, PW = 4, PR = 5, CP = 6, CW = 7, CR = 8, HAND = 9, BLADE = 12, EDGE = 15, GRIP = 18, FRONT = 21, UP = 24, N = 27;
+    private static final float[]
+            STAND = {0, -.020f, 0, .02f, -.20f, 0, .02f, .08f, 0, -.29f, -.05f, .12f, -.24f, -.42f, .88f, 0, -.88f, -.42f, .27f, -.05f, .20f, .60f, .02f, .80f, 0, 1, 0},
+            WALK = {0, -.022f, 0, .04f, 0, 0, .03f, 0, 0, -.29f, -.03f, .10f, -.18f, -.16f, .97f, 0, -.97f, -.16f, .32f, -.04f, .11f, .96f, 0, .28f, 0, 1, 0},
+            RUN = {0, -.050f, 0, .10f, 0, 0, .09f, 0, 0, -.27f, .09f, .10f, -.16f, .52f, .84f, 0, -.84f, .52f, .345f, .04f, .08f, 1, .06f, .06f, -.06f, 1, .06f},
+            GUARD = {0, -.085f, 0, .08f, -.34f, 0, .07f, .22f, 0, -.29f, .10f, -.04f, .06f, .10f, 1, 0, -1, .10f, .09f, -.02f, .39f, .10f, .02f, 1, 0, 1, -.03f},
+            JUMP = {0, 0, 0, .06f, 0, 0, .06f, 0, 0, -.44f, .16f, .10f, -.50f, .45f, .74f, 0, -.85f, .52f, .37f, .12f, .18f, .82f, .10f, .56f, -.12f, 1, 0},
+            TUCK = {0, -.540f, 0, .95f, 0, 0, .85f, 0, 0, -.25f, .04f, .22f, -.16f, .95f, .25f, 0, -.25f, .95f, .25f, .02f, .24f, 1, 0, 0, 0, 1, 0};
+
+    /** Sword moves as key poses: time | pelvis turn | chest tip, turn, roll | hand | blade | edge. */
+    private static final float[][][] SWINGS = {
+            {{.12f, -.25f, -.04f, -.65f, -.05f, -.45f, .46f, -.10f, -.50f, .72f, -.48f, .30f, .50f, .80f},          // cut from the right
+             {.20f, .05f, .12f, .05f, 0, -.18f, .35f, .49f, -.55f, .24f, .80f, .75f, -.45f, .48f},
+             {.27f, .20f, .16f, .58f, .04f, .14f, .17f, .45f, .80f, -.20f, .56f, .50f, -.30f, -.80f},
+             {.36f, .22f, .16f, .70f, .05f, .20f, .10f, .34f, .94f, -.28f, -.12f, -.10f, -.30f, -.95f}, {.58f}},
+            {{.11f, .20f, .02f, .72f, .04f, .16f, .37f, .32f, .80f, .55f, -.22f, .20f, .30f, .93f},                 // backhand
+             {.19f, .02f, .10f, .05f, 0, -.06f, .35f, .52f, .52f, .12f, .84f, -.80f, -.20f, .55f},
+             {.26f, -.18f, .10f, -.48f, -.03f, -.34f, .26f, .43f, -.72f, -.05f, .69f, -.70f, 0, -.70f},
+             {.35f, -.20f, .10f, -.60f, -.04f, -.46f, .20f, .24f, -.97f, -.12f, .05f, 0, -.20f, -1}, {.56f}},
+            {{.13f, -.22f, .02f, -.62f, 0, -.31f, .17f, -.20f, .10f, .05f, 1, 0, -1, .05f},                         // thrust
+             {.21f, .18f, .18f, .48f, 0, -.10f, .31f, .56f, .02f, -.03f, 1, 0, -1, -.03f},
+             {.31f, .18f, .18f, .48f, 0, -.10f, .31f, .55f, .02f, -.03f, 1, 0, -1, -.03f}, {.56f}}};
+    private static final int[] KEYED = {PW, CP, CW, CR, HAND, HAND + 1, HAND + 2, BLADE, BLADE + 1, BLADE + 2, EDGE, EDGE + 1, EDGE + 2};
+    private static final float NEXT_SWING = .30f, HIT_FROM = .11f, HIT_TO = .30f;
+
+    private final float[] pose = STAND.clone(), goal = new float[N], from = new float[N];
+
+    // ------------------------------------------------------------ movement
+    void update(float dt, Controls.Frame in, float camYaw) {
+        time += dt;
+        jumpAsk = in.jump ? .13f : jumpAsk - dt;
+        swingAsk = in.attack ? .30f : swingAsk - dt;
+        rollAsk = in.roll ? .18f : rollAsk - dt;
+
+        // the stick is relative to the camera
+        float push = Math.min(1, Mat.len(in.moveX, in.moveY)), s = sin(camYaw), c = cos(camYaw), toX = 0, toZ = 0;
+        if (push > .01f) {
+            float l = Mat.len(in.moveX, in.moveY);
+            toX = (in.moveY * s - in.moveX * c) / l;
+            toZ = (in.moveY * c + in.moveX * s) / l;
+        }
+
+        if (rollAsk > 0 && grounded && roll < 0) {
+            rollAsk = roll = 0;
+            swing = -1;
+            rollX = push > .2f ? toX : sin(yaw);
+            rollZ = push > .2f ? toZ : cos(yaw);
+        }
+        if (swingAsk > 0 && roll < 0 && (swing < 0 || swingT > NEXT_SWING)) {
+            swingAsk = swingT = 0;
+            swing = in.block ? 2 : (swing + 1) % 3;
+            swingYaw = in.block ? camYaw : push > .2f ? (float) Math.atan2(toX, toZ) : yaw;
+            System.arraycopy(pose, 0, from, 0, N);
+        }
+        if (jumpAsk > 0 && roll < 0 && (grounded || offGround < .10f)) {
+            jumpAsk = 0;
+            vy = Tuning.JUMP_SPEED;
+            grounded = false;
+            offGround = 1;
+        }
+        guarding = in.block && roll < 0;
+
+        // speed
+        float target = push < .5f ? push * 2 * Tuning.WALK_SPEED : lerp(Tuning.WALK_SPEED, Tuning.JOG_SPEED, push * 2 - 1);
+        sprinting = in.sprint && push > .5f && !guarding && swing < 0 && roll < 0;
+        if (sprinting) target = Tuning.SPRINT_SPEED;
+        if (guarding) target = Math.min(target, Tuning.GUARD_SPEED);
+        float goX = toX * target, goZ = toZ * target;
+        float rate = target > speed - .1f ? Tuning.ACCELERATION : Tuning.BRAKING;
+        if (!grounded) {
+            rate = push > .01f ? Tuning.AIR_CONTROL : .5f;
+        } else if (roll >= 0) {
+            float k = roll / Tuning.ROLL_TIME, v = Tuning.ROLL_SPEED * (1 - .5f * k * k);
+            goX = rollX * v; goZ = rollZ * v; rate = 60;
+        } else if (swing >= 0) {
+            float lunge = swingT > .08f && swingT < .21f ? (swing == 2 ? 3f : 2.2f) : 0;
+            goX = goX * .2f + sin(swingYaw) * lunge;
+            goZ = goZ * .2f + cos(swingYaw) * lunge;
+            rate = 40;
+        }
+        float dx = goX - vx, dz = goZ - vz, d = Mat.len(dx, dz), step = Math.min(d, rate * dt);
+        if (d > 1e-5f) { vx += dx / d * step; vz += dz / d * step; }
+        speed = Mat.len(vx, vz);
+
+        // facing
+        float want = roll >= 0 ? (float) Math.atan2(rollX, rollZ) : swing >= 0 ? swingYaw : guarding ? camYaw : push > .05f ? (float) Math.atan2(toX, toZ) : yaw;
+        float turn = Mat.wrap(want - yaw) * (1 - (float) Math.exp(-dt * Tuning.TURN_SPEED * (grounded ? 1.2f : .4f)));
+        turn = clamp(turn, -14 * dt, 14 * dt);
+        yaw = Mat.wrap(yaw + turn);
+        turnRate += (turn / Math.max(dt, 1e-4f) - turnRate) * (1 - (float) Math.exp(-dt * 12));
+
+        // position, ground and edges
+        float oldX = x, oldZ = z, oldY = y;
+        x += vx * dt; z += vz * dt;
+        boolean over = Math.abs(x) <= HALF && Math.abs(z) <= HALF;
+        if (grounded) {
+            offGround = 0;
+            if (!over) { grounded = false; vy = 0; }
+        } else {
+            offGround += dt;
+            vy -= Tuning.GRAVITY * dt;
+            y += vy * dt;
+            if (over && oldY >= 0 && y <= 0) {
+                squashV += Math.min(-vy, 14) * .62f;
+                y = vy = 0;
+                grounded = true;
+            } else if (over && y < 0) {                       // side of the plate
+                x = oldX; z = oldZ; vx = vz = 0;
+            }
+        }
+        if (y < -30) {                                        // fell off: start again in the middle
+            x = z = vx = vz = vy = 0;
+            y = 3;
+            offGround = 1;
+        }
+
+        if (roll >= 0 && (roll += dt) >= Tuning.ROLL_TIME) roll = -1;
+        if (swing >= 0) {
+            swingT += dt;
+            float[][] keys = SWINGS[swing];
+            if (swingT >= keys[keys.length - 1][0]) swing = -1;
+        }
+        animate(dt);
+    }
+
+    /** True while the blade is cutting, for the streak behind it. */
+    boolean cutting() { return swing >= 0 && swingT > HIT_FROM && swingT < HIT_TO; }
+
+    String state() {
+        if (roll >= 0) return "ROLL";
+        if (swing >= 0) return swing == 0 ? "SLASH" : swing == 1 ? "BACKHAND" : "THRUST";
+        if (!grounded) return y < 0 ? "FALLING" : vy > 0 ? "JUMP" : "FALL";
+        if (guarding) return speed > .2f ? "GUARD WALK" : "GUARD";
+        if (speed < .2f) return "STAND";
+        return speed < 2.2f ? "WALK" : speed < 4.4f ? "JOG" : "SPRINT";
+    }
+
+    // ------------------------------------------------------------ animation
+    private void animate(float dt) {
+        float run = ease(1.8f, 3.3f, speed), dash = ease(4.2f, 6.2f, speed);
+        wMove = toward(wMove, grounded && speed > .3f && roll < 0 ? 1 : 0, dt * 8);
+        wGuard = toward(wGuard, guarding ? 1 : 0, dt * 8);
+        wAir = toward(wAir, grounded ? 0 : 1, dt * 9);
+        wRoll = toward(wRoll, roll >= 0 && roll < Tuning.ROLL_TIME - .10f ? 1 : 0, dt * 11);
+        leanIn += (clamp(-turnRate * speed * .010f, -.20f, .20f) - leanIn) * (1 - (float) Math.exp(-dt * 10));
+        squashV += (-squash * 210 - squashV * 23) * dt;
+        squash += squashV * dt;
+
+        // one stride: how long it takes and how much of it each foot spends on the ground
+        float period = speed < 1.6f ? lerp(1.15f, .98f, speed / 1.6f) : speed < 3.6f ? lerp(.98f, .70f, (speed - 1.6f) / 2) : lerp(.70f, .56f, clamp((speed - 3.6f) / 2.8f, 0, 1));
+        float stance = speed < 1.6f ? .62f : speed < 3.6f ? lerp(.62f, .38f, (speed - 1.6f) / 2) : lerp(.38f, .28f, clamp((speed - 3.6f) / 2.8f, 0, 1));
+        if (grounded && speed > .05f) phase = (phase + dt / period) % 1;
+        float a = Mat.TAU * phase, swingArm = cos(a), bob = cos(2 * (a - Mat.PI * stance));
+
+        // upper body: blend the still poses, then add the rhythm of the stride
+        float move = Mat.ease(0, 1, wMove), guard = Mat.ease(0, 1, wGuard), air = Mat.ease(0, 1, wAir), tuck = Mat.ease(0, 1, wRoll);
+        for (int i = 0; i < N; i++) {
+            float v = lerp(STAND[i], lerp(WALK[i], RUN[i], run), move);
+            v = lerp(v, GUARD[i], i < HAND || i >= GRIP ? guard : guard * .9f);
+            v = lerp(v, JUMP[i], i >= GRIP ? air * (1 - guard) : air);
+            goal[i] = lerp(v, TUCK[i], tuck);
+        }
+        float pump = move * (1 - air) * (1 - tuck), free = pump * (1 - guard);
+        goal[PY] += pump * bob * lerp(.016f, lerp(-.030f, -.038f, dash), run) - .02f * dash * pump;
+        goal[PP] += dash * .11f * pump;
+        goal[CP] += dash * .06f * pump + sin(time * 1.8f) * .012f;
+        goal[PW] -= swingArm * lerp(.09f, .17f, run) * pump;
+        goal[CW] += swingArm * lerp(.17f, .36f, run) * free;
+        goal[PX] += cos(a - Mat.PI * stance) * lerp(.022f, .008f, run) * pump;
+        goal[PR] += (cos(a - Mat.PI * stance) * .030f + leanIn) * pump;
+        goal[HAND + 2] += swingArm * lerp(.08f, lerp(.17f, .24f, dash), run) * free;
+        goal[HAND + 1] += (swingArm * lerp(.01f, .09f, run) + sin(time * 1.8f + 1) * .004f) * free;
+        goal[BLADE + 1] += swingArm * lerp(.04f, .30f, run) * free;
+        goal[GRIP + 2] -= swingArm * lerp(.03f, .07f, run) * free;
+        goal[GRIP + 1] += bob * lerp(.006f, .016f, run) * free;
+
+        float follow = 1 - (float) Math.exp(-dt * 26);
+        for (int i = 0; i < N; i++) pose[i] += (goal[i] - pose[i]) * follow;
+        if (swing >= 0) strike();
+        solve(dt, run, dash, stance, period, move, air, tuck);
+    }
+
+    /** Plays the current sword move over the pose. */
+    private void strike() {
+        float[][] keys = SWINGS[swing];
+        int last = keys.length - 2, k = 0;
+        while (k <= last && swingT > keys[k][0]) k++;
+        float t0 = k == 0 ? 0 : keys[k - 1][0], t = clamp((swingT - t0) / (keys[k][0] - t0), 0, 1);
+        if (k == 0 || k > last) t = t * t * (3 - 2 * t);
+        for (int i = 0; i < KEYED.length; i++) {
+            int at = KEYED[i];
+            float a = k == 0 ? from[at] : keys[k - 1][i + 1], b = k > last ? goal[at] : keys[k][i + 1];
+            pose[at] = lerp(a, b, t);
+        }
+        pose[PY] = Math.min(pose[PY], -.055f);
+    }
+
+    // ------------------------------------------------------------ skeleton
+    private static final float HIPS = .985f, UPPER_LEG = .43f, LOWER_LEG = .42f, UPPER_ARM = .28f, LOWER_ARM = .30f, SOLE = .085f;
+    private final float[] root = Mat.id(), tumble = Mat.id(), turned = Mat.id(), pel = Mat.id(), che = Mat.id(), tmp = Mat.id();
+    private final float[][] local = new float[PARTS][16], foot = new float[2][5];     // foot: x y z pitch yaw
+    private final float[] p = new float[3], q = new float[3], u = new float[3], w = new float[3], end = new float[3], mid = new float[3], stride = new float[4];
+    // where each foot is planted while he stands: x z yaw, and the step it is taking
+    private final float[][] plant = {{.12f, .12f, 0}, {-.12f, -.12f, 0}}, start = new float[2][3];
+    private final float[] stepT = {-1, -1};
+
+    private void solve(float dt, float run, float dash, float stance, float period, float move, float air, float tuck) {
+        Mat.place(root, x, y, z, yaw, 0, 0);
+        placeFeet(dt, run, dash, stance, period, move, air, tuck);
+
+        // hips, lowered just enough for both feet to reach the ground
+        float rise = HIPS + pose[PY] - squash;
+        for (int i = 0; i < 2; i++) {
+            Mat.place(pel, pose[PX], rise, pose[PZ], pose[PW], pose[PP], pose[PR]);
+            Mat.point(p, pel, hip[i][0], hip[i][1], hip[i][2]);
+            float flat = Mat.len(p[0] - foot[i][0], p[2] - foot[i][2]), reach = (UPPER_LEG + LOWER_LEG) * .996f;
+            float most = foot[i][1] + (float) Math.sqrt(Math.max(.02f, reach * reach - flat * flat));
+            if (p[1] > most) rise -= Math.min(p[1] - most, .22f) * (1 - air) * (1 - tuck);
+        }
+        Mat.place(pel, pose[PX], rise, pose[PZ], pose[PW], pose[PP], pose[PR]);
+        Mat.place(tmp, 0, .07f, 0, pose[CW], pose[CP], pose[CR]);
+        Mat.mul(che, pel, tmp);
+        // the head keeps looking ahead while the body twists under it
+        float ahead = 1 - tuck;
+        Mat.place(tmp, 0, .46f, .004f, -(pose[PW] + pose[CW]) * .85f * ahead, -(pose[PP] + pose[CP]) * .75f * ahead + .5f * tuck, -pose[PR] * .6f * ahead);
+        Mat.mul(local[HEAD], che, tmp);
+        System.arraycopy(pel, 0, local[PELVIS], 0, 16);
+        System.arraycopy(che, 0, local[CHEST], 0, 16);
+
+        for (int i = 0; i < 2; i++) {
+            float side = i == 0 ? 1 : -1;
+            // leg
+            Mat.point(p, pel, hip[i][0], hip[i][1], hip[i][2]);
+            q[0] = foot[i][0]; q[1] = foot[i][1]; q[2] = foot[i][2];
+            float toes = foot[i][4] * .7f + pose[PW] * .3f;
+            u[0] = sin(toes) + side * .10f; u[1] = .12f; u[2] = cos(toes);
+            limb(p, q, u, UPPER_LEG, LOWER_LEG, local[THIGH + i], local[SHIN + i]);
+            Mat.unpoint(knee[i], pel, mid[0], mid[1], mid[2]);
+            float lean = (float) Math.atan2(local[SHIN + i][6], local[SHIN + i][5]);
+            Mat.place(local[FOOT + i], end[0], end[1], end[2], foot[i][4], lean + clamp(foot[i][3] - lean, -.55f, .95f), 0);
+
+            // arm: the hand goes to its grip and the elbow follows
+            int hold = i == 0 ? GRIP : HAND;
+            Mat.point(p, che, side * .195f, .40f, -.005f);
+            Mat.point(q, che, pose[hold], pose[hold + 1], pose[hold + 2]);
+            if (i == 0) Mat.dir(u, che, .08f, -.50f, -.85f);       // shield elbow stays behind the board
+            else Mat.dir(u, che, -.55f, -.62f, -.55f);
+            limb(p, q, u, UPPER_ARM, LOWER_ARM, local[ARM + i], local[FOREARM + i]);
+            Mat.dir(u, che, side * .42f, -.90f, 0);
+            for (int k = 0; k < 3; k++) u[k] = -(u[k] - local[ARM + i][4 + k]) * .5f;
+            Mat.dir(w, che, 0, 0, 1);
+            Mat.frame(local[PAD + i], p, u, w);
+            // what it holds
+            int y = i == 0 ? UP : BLADE, z = i == 0 ? FRONT : EDGE;
+            Mat.dir(u, che, pose[y], pose[y + 1], pose[y + 2]);
+            Mat.dir(w, che, pose[z], pose[z + 1], pose[z + 2]);
+            Mat.frame(local[i == 0 ? SHIELD : SWORD], end, u, w);
+        }
+
+        System.arraycopy(root, 0, turned, 0, 16);
+        if (roll >= 0) {                                      // tumble around the middle of the tucked body
+            float t = roll / Tuning.ROLL_TIME, turn = Mat.TAU * (t * .35f + .65f * t * t * (3 - 2 * t));
+            Mat.place(tmp, 0, .43f, .10f, 0, turn, 0);
+            Mat.mul(tumble, root, tmp);
+            Mat.place(tmp, 0, -.43f, -.10f, 0, 0, 0);
+            Mat.mul(turned, tumble, tmp);
+        }
+        for (int i = 0; i < PARTS; i++) Mat.mul(part[i], turned, local[i]);
+
+        float s = sin(yaw), c = cos(yaw), k = 1 - (float) Math.exp(-dt * 9);
+        dragX += (clamp(-(vx * c - vz * s) * .013f, -.07f, .07f) - dragX) * k;
+        dragZ += (clamp(-(vx * s + vz * c) * .013f, -.08f, .08f) - dragZ) * k;
+    }
+
+    private void placeFeet(float dt, float run, float dash, float stance, float period, float move, float air, float tuck) {
+        float s = sin(yaw), c = cos(yaw), v = Math.max(speed, .01f);
+        float side = (vx * c - vz * s) / v, fore = (vx * s + vz * c) / v;       // direction of travel seen by the body
+        float wide = lerp(.105f, .070f, run), spread = lerp(.12f, .17f, wGuard), open = lerp(.14f, .10f, wGuard);
+        if (swing >= 0) spread = .20f;
+        for (int i = 0; i < 2; i++) {
+            float lr = i == 0 ? 1 : -1;
+            float[] f = foot[i], pl = plant[i];
+            // standing: feet stay where they are planted and take a step when they end up too far away
+            float homeX = lr * .125f, homeZ = lr * spread, homeYaw = Mat.wrap(yaw + lr * open + (i == 1 ? -.25f : 0));
+            float wx = x + homeX * c + homeZ * s, wz = z - homeX * s + homeZ * c, lift = 0;
+            float away = Mat.len(wx - pl[0], wz - pl[1]) + .22f * Math.abs(Mat.wrap(homeYaw - pl[2]));
+            if (stepT[i] < 0 && stepT[1 - i] < 0 && away > .13f) {
+                stepT[i] = 0;
+                System.arraycopy(pl, 0, start[i], 0, 3);
+            }
+            if (stepT[i] >= 0) {
+                stepT[i] += dt / .19f;
+                float t = ease(0, 1, stepT[i]);
+                pl[0] = lerp(start[i][0], wx, t);
+                pl[1] = lerp(start[i][1], wz, t);
+                pl[2] = start[i][2] + Mat.wrap(homeYaw - start[i][2]) * t;
+                lift = .07f * sin(Mat.PI * clamp(stepT[i], 0, 1));
+                if (stepT[i] >= 1) stepT[i] = -1;
+            }
+            float rx = pl[0] - x, rz = pl[1] - z;
+            f[0] = rx * c - rz * s; f[1] = SOLE + lift; f[2] = rx * s + rz * c; f[3] = lift * 2.2f; f[4] = Mat.wrap(pl[2] - yaw);
+
+            if (move > 0) {
+                stride((phase + i * .5f) % 1, stance, period, run, dash, fore);
+                f[0] = lerp(f[0], lr * wide + side * stride[0] * .60f, move);
+                f[1] = lerp(f[1], stride[2], move);
+                f[2] = lerp(f[2], fore * stride[0] + stride[1] - .02f * run, move);
+                f[3] = lerp(f[3], stride[3], move);
+                f[4] = lerp(f[4], lr * .06f, move);
+            }
+            if (air > 0) {                                    // legs pull up in the middle of a jump and reach down to land
+                float up = clamp(vy / Tuning.JUMP_SPEED, -1, 1), pull = 1 - up * up, split = clamp(speed / 5, .35f, 1);
+                f[0] = lerp(f[0], lr * .10f, air);
+                f[1] = lerp(f[1], SOLE + (i == 0 ? .30f : .20f) * pull + .02f, air);
+                f[2] = lerp(f[2], (i == 0 ? .24f : -.30f) * split * (.45f + .55f * pull) + .02f, air);
+                f[3] = lerp(f[3], i == 0 ? .25f : .85f, air);
+                f[4] = lerp(f[4], lr * .10f, air);
+            }
+            if (tuck > 0) {
+                f[0] = lerp(f[0], lr * .11f, tuck);
+                f[1] = lerp(f[1], i == 0 ? .20f : .15f, tuck);
+                f[2] = lerp(f[2], i == 0 ? .16f : .08f, tuck);
+                f[3] = lerp(f[3], .5f, tuck);
+                f[4] = lerp(f[4], lr * .10f, tuck);
+            }
+            if (move > .5f || air > .5f || tuck > .5f) {      // when he stops, the feet carry on from here
+                pl[0] = x + f[0] * c + f[2] * s;
+                pl[1] = z - f[0] * s + f[2] * c;
+                pl[2] = yaw + f[4];
+                stepT[i] = -1;
+            }
+        }
+    }
+
+    /** One foot through a stride. Fills stride with: travel along the way he moves, shift along the foot, height, pitch. */
+    private void stride(float t, float stance, float period, float run, float dash, float fore) {
+        float half = Math.min(speed * stance * period / 2, .56f), ahead = Math.max(0, fore);
+        float heel = lerp(lerp(.36f, .16f, run), .02f, dash) * ahead, push = lerp(.72f, .95f, run) * (ahead * .8f + .2f);
+        if (t < stance) {
+            float k = t / stance;
+            float pitch = k < .2f ? -heel * (1 - k / .2f) : k > .52f ? push * (float) Math.pow((k - .52f) / .48f, 1.7) : 0;
+            stride[0] = half * (1 - 2 * k);
+            stand(pitch);
+        } else {
+            float k = (t - stance) / (1 - stance), e = k * k * (3 - 2 * k);
+            stand(push);
+            float s0 = stride[1], h0 = stride[2];
+            stand(-heel);
+            stride[0] = half * (2 * e - 1);
+            stride[1] = lerp(s0, stride[1], e);
+            stride[2] = lerp(h0, stride[2], e) + lerp(.045f, lerp(.17f, .30f, dash), run) * sin(Mat.PI * (float) Math.pow(k, lerp(.95f, .72f, run)));
+            stride[3] = lerp(push + lerp(.1f, .55f, run) * sin(Mat.PI * Math.min(1, k * 1.6f)), -heel, e);
+        }
+    }
+
+    /** Ankle position when a tilted foot touches the ground: on the ball if the heel is up, on the heel if the toes are up. */
+    private void stand(float pitch) {
+        float s = sin(Math.abs(pitch)), c = cos(pitch);
+        stride[1] = pitch >= 0 ? .13f - .13f * c + SOLE * s : -.06f + .06f * c - SOLE * s;
+        stride[2] = (pitch >= 0 ? .13f : .06f) * s + SOLE * c;
+        stride[3] = pitch;
+    }
+
+    /** Bends a two-bone limb from a to reach b, with the joint pointing toward the pole. Leaves the joint in mid and the tip in end. */
+    private void limb(float[] a, float[] b, float[] pole, float l1, float l2, float[] m1, float[] m2) {
+        float dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
+        float d = Math.max(1e-4f, (float) Math.sqrt(dx * dx + dy * dy + dz * dz)), l = clamp(d, Math.abs(l1 - l2) + .02f, (l1 + l2) * .9985f);
+        dx /= d; dy /= d; dz /= d;
+        float k = pole[0] * dx + pole[1] * dy + pole[2] * dz;
+        pole[0] -= dx * k; pole[1] -= dy * k; pole[2] -= dz * k;
+        Mat.norm(pole);
+        float in = (l1 * l1 + l * l - l2 * l2) / (2 * l), out = (float) Math.sqrt(Math.max(0, l1 * l1 - in * in));
+        mid[0] = a[0] + dx * in + pole[0] * out; mid[1] = a[1] + dy * in + pole[1] * out; mid[2] = a[2] + dz * in + pole[2] * out;
+        end[0] = a[0] + dx * l; end[1] = a[1] + dy * l; end[2] = a[2] + dz * l;
+        for (int i = 0; i < 3; i++) { w[i] = a[i] - mid[i]; stride[i] = pole[i]; }
+        Mat.frame(m1, a, w, stride);
+        for (int i = 0; i < 3; i++) { w[i] = mid[i] - end[i]; stride[i] = pole[i]; }
+        Mat.frame(m2, mid, w, stride);
+    }
+}
+'''
+
+// ======== game loop, camera and drawing ========
+game[code + 'Game.java'] = '''\
+package com.legionary.game;
+
+import static com.legionary.game.Mat.clamp;
+import static com.legionary.game.Mat.cos;
+import static com.legionary.game.Mat.lerp;
+import static com.legionary.game.Mat.sin;
+
+import android.opengl.GLES20;
+import android.opengl.GLSurfaceView;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import javax.microedition.khronos.egl.EGLConfig;
+import javax.microedition.khronos.opengles.GL10;
+
+/** The game loop: reads the controls, moves the soldier and the camera, and draws the frame. */
+final class Game implements GLSurfaceView.Renderer {
+    private static final float HALF = Tuning.PLATE_SIZE / 2;
+    private static final float[] SUN = {-.42f, .80f, -.43f};           // points toward the light, about length 1
+
+    final Soldier man = new Soldier();
+    volatile int fps;
+    private final Controls controls;
+    private final Controls.Frame in = new Controls.Frame();
+    private long last;
+    private int frames;
+    private float clock, pace = 1 / 60f;
+
+    Game(Controls controls) { this.controls = controls; }
+
+    @Override
+    public void onDrawFrame(GL10 gl) {
+        long now = System.nanoTime();
+        float dt = clamp((now - last) / 1e9f, .001f, .05f);
+        last = now;
+        clock += dt;
+        if (++frames >= 30) { fps = Math.round(frames / clock); frames = 0; clock = 0; }
+        pace += (dt - pace) * .2f;                                     // evens out small timing wobbles
+        step(pace);
+        draw();
+    }
+
+    // ------------------------------------------------------------ camera
+    private float yaw, pitch = .24f, wantYaw, wantPitch = .24f, zoom = 1, dist = Tuning.CAMERA_DISTANCE, fov = 50, untouched;
+    private float followX, followY, followZ, eyeX, eyeY, eyeZ;
+
+    void step(float dt) {
+        controls.read(in);
+        wantYaw -= in.lookX * Tuning.LOOK_SPEED;
+        wantPitch = clamp(wantPitch + in.lookY * Tuning.LOOK_SPEED * .8f, -.32f, 1.25f);
+        zoom = clamp(zoom * in.zoom, .55f, 2.2f);
+        // running sideways slowly swings the camera round, unless a finger is steering it
+        untouched = in.looking ? 0 : untouched + dt;
+        if (untouched > .5f && !man.guarding) wantYaw -= in.moveX * clamp(man.speed / Tuning.JOG_SPEED, 0, 1.3f) * Tuning.AUTO_TURN * dt;
+        if (Math.abs(wantYaw) > Mat.TAU) { float full = Math.signum(wantYaw) * Mat.TAU; wantYaw -= full; yaw -= full; }
+
+        int parts = dt > .010f ? (int) Math.ceil(dt / .0085f) : 1;     // small steps keep fast moves smooth
+        for (int i = 0; i < parts; i++) {
+            man.update(dt / parts, in, wantYaw);
+            in.attack = in.jump = in.roll = false;
+            trace(dt / parts);
+        }
+
+        float turn = 1 - (float) Math.exp(-dt * 26), move = 1 - (float) Math.exp(-dt * 16), rise = 1 - (float) Math.exp(-dt * 9);
+        yaw += (wantYaw - yaw) * turn;
+        pitch += (wantPitch - pitch) * turn;
+        if (Mat.len(man.x - followX, man.z - followZ) > 12) { followX = man.x; followY = man.y; followZ = man.z; }
+        followX += (man.x - followX) * move;
+        followZ += (man.z - followZ) * move;
+        followY += (man.y - followY) * rise;
+        float slow = 1 - (float) Math.exp(-dt * 5);
+        dist += (Tuning.CAMERA_DISTANCE * zoom * (man.guarding ? .82f : man.sprinting ? 1.10f : 1) - dist) * slow;
+        fov += ((man.sprinting ? 56 : 50) - fov) * slow;
+
+        float aimY = followY + 1.32f, d = dist;
+        if (followY > -.5f && pitch < 0) d = Math.min(d, (aimY - .18f) / -sin(pitch));   // stay above the plate
+        eyeX = followX - sin(yaw) * cos(pitch) * d;
+        eyeY = aimY + sin(pitch) * d;
+        eyeZ = followZ - cos(yaw) * cos(pitch) * d;
+    }
+
+    // ------------------------------------------------------------ streak behind the blade
+    private static final int MARKS = 48;
+    private static final float FADE = .12f;
+    private final float[][] marks = new float[MARKS][7];               // near the hilt xyz, tip xyz, age
+    private int newest, used;
+    private final float[] p = new float[3];
+    private final Geo streak = new Geo();
+
+    private void trace(float dt) {
+        for (int i = 0; i < used; i++) marks[(newest - i + MARKS) % MARKS][6] += dt;
+        while (used > 0 && marks[(newest - used + 1 + MARKS) % MARKS][6] > FADE) used--;
+        if (!man.cutting()) return;
+        newest = (newest + 1) % MARKS;
+        used = Math.min(used + 1, MARKS);
+        float[] m = marks[newest];
+        Mat.point(p, man.part[Soldier.SWORD], 0, .24f, 0);
+        m[0] = p[0]; m[1] = p[1]; m[2] = p[2];
+        Mat.point(p, man.part[Soldier.SWORD], 0, .58f, 0);
+        m[3] = p[0]; m[4] = p[1]; m[5] = p[2]; m[6] = 0;
+    }
+
+    private void shapeStreak() {
+        streak.clear();
+        for (int i = 0; i < used; i++) {
+            float[] m = marks[(newest - i + MARKS) % MARKS];
+            float a = clamp(1 - m[6] / FADE, 0, 1);
+            p[0] = m[0]; p[1] = m[1]; p[2] = m[2];
+            int k = streak.color(0xFFFFFF, 0).vert(p, 0, 1, 0);
+            p[0] = m[3]; p[1] = m[4]; p[2] = m[5];
+            streak.color(0xFFFFFF, a * a * .55f).vert(p, 0, 1, 0);
+            if (i > 0) { streak.tri(k - 2, k - 1, k); streak.tri(k - 1, k + 1, k); }
+        }
+    }
+
+    // ------------------------------------------------------------ drawing
+    private static final String NL = String.valueOf((char) 10);
+    private static final String FINE = "#ifdef GL_FRAGMENT_PRECISION_HIGH" + NL + "precision highp float;" + NL + "#else" + NL + "precision mediump float;" + NL + "#endif" + NL;
+    private static final String VERTEX = "attribute vec3 aP; attribute vec3 aN; attribute vec4 aC; uniform mat4 uVP; uniform mat4 uM;"
+            + "varying vec3 vP; varying vec3 vN; varying vec4 vC;"
+            + "void main() { vec4 w = uM * vec4(aP, 1.0); vP = w.xyz; vN = (uM * vec4(aN, 0.0)).xyz; vC = aC; gl_Position = uVP * w; }";
+    private static final String SOLID = FINE + "uniform vec3 uEye; uniform vec3 uSun; varying vec3 vP; varying vec3 vN; varying vec4 vC;"
+            + "void main() {"
+            + "  vec3 n = normalize(vN), v = normalize(uEye - vP);"
+            + "  if (dot(n, v) < 0.0) n = -n;"
+            + "  vec3 base = vC.rgb * vC.rgb;"
+            + "  float sun = max(dot(n, uSun), 0.0), hot = max(dot(n, normalize(uSun + v)), 0.0);"
+            + "  vec3 sky = mix(vec3(0.27, 0.25, 0.23), vec3(0.50, 0.56, 0.64), n.y * 0.5 + 0.5);"
+            + "  vec3 cloth = base * (sky + vec3(1.05, 0.99, 0.88) * sun) + vec3(0.035) * pow(1.0 - max(dot(n, v), 0.0), 3.0);"
+            + "  vec3 room = mix(vec3(0.10, 0.09, 0.09), vec3(0.92, 0.97, 1.05), smoothstep(-0.45, 0.75, reflect(-v, n).y));"
+            + "  vec3 metal = base * (sky * 0.35 + room * 0.75 + 0.45 * sun) + base * pow(hot, 40.0) * 2.2;"
+            + "  gl_FragColor = vec4(sqrt(mix(cloth, metal, vC.a)), 1.0);"
+            + "}";
+    private static final String GROUND = FINE + "uniform sampler2D uT; uniform float uHalf; uniform float uLight; varying vec3 vP;"
+            + "void main() {"
+            + "  if (abs(vP.x) > uHalf || abs(vP.z) > uHalf) discard;"
+            + "  vec3 c = texture2D(uT, vP.xz * 0.125).rgb;"
+            + "  gl_FragColor = vec4(c * uLight, 1.0);"
+            + "}";
+    private static final String GLOW = FINE + "varying vec4 vC; void main() { gl_FragColor = vC; }";
+
+    private Look solid, ground, glow;
+    private int texture;
+    private Mesh plateTop, plateSides, skirt, streakMesh;
+    private final Mesh[] mesh = new Mesh[Soldier.PARTS];
+    private final Skirt cloth = new Skirt();
+    private final float[] projection = Mat.id(), view = Mat.id(), vp = Mat.id(), tmp = Mat.id(), still = Mat.id();
+    private final float[] flat = {1, 0, 0, 0, -SUN[0] / SUN[1], 0, -SUN[2] / SUN[1], 0, 0, 0, 1, 0, 0, .004f, 0, 1};   // squashes a shape into its shadow
+    private float aspect = 2;
+
+    @Override
+    public void onSurfaceCreated(GL10 gl, EGLConfig config) {
+        solid = new Look(SOLID);
+        ground = new Look(GROUND);
+        glow = new Look(GLOW);
+        texture = gridTexture();
+
+        Geo arm = Body.arm(), forearm = Body.forearm(), pad = Body.pad(), thigh = Body.thigh(), shin = Body.shin(), foot = Body.foot();
+        Geo[] shape = {Body.pelvis(), Body.chest(), Body.head(), Body.sword(), Body.shield(), arm, arm, forearm, forearm, pad, pad, thigh, thigh, shin, shin, foot, foot};
+        for (int i = 0; i < shape.length; i++) mesh[i] = i > 0 && shape[i] == shape[i - 1] ? mesh[i - 1] : new Mesh(shape[i], false);
+        skirt = new Mesh(cloth.geo, true);
+        streakMesh = new Mesh(streak, true);
+        plateTop = new Mesh(new Geo().quad(-HALF, 0, -HALF, HALF, 0, -HALF, HALF, 0, HALF, -HALF, 0, HALF), false);
+        Geo sides = new Geo().color(0x6E7276, 0);
+        for (int s = -1; s <= 1; s += 2) {
+            sides.quad(-HALF, -1, s * HALF, HALF, -1, s * HALF, HALF, 0, s * HALF, -HALF, 0, s * HALF);
+            sides.quad(s * HALF, -1, -HALF, s * HALF, -1, HALF, s * HALF, 0, HALF, s * HALF, 0, -HALF);
+        }
+        plateSides = new Mesh(sides.quad(-HALF, -1, -HALF, HALF, -1, -HALF, HALF, -1, HALF, -HALF, -1, HALF), false);
+
+        for (int i = 0; i < 3; i++) GLES20.glEnableVertexAttribArray(i);
+        GLES20.glEnable(GLES20.GL_DEPTH_TEST);
+        GLES20.glDisable(GLES20.GL_CULL_FACE);
+        GLES20.glBlendFuncSeparate(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA, GLES20.GL_ZERO, GLES20.GL_ONE);
+        GLES20.glClearColor(.80f, .84f, .87f, 1);
+        last = System.nanoTime();
+    }
+
+    @Override
+    public void onSurfaceChanged(GL10 gl, int width, int height) {
+        GLES20.glViewport(0, 0, width, height);
+        aspect = width / (float) Math.max(1, height);
+    }
+
+    void draw() {
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT | GLES20.GL_DEPTH_BUFFER_BIT);
+        Mat.perspective(projection, fov * Mat.PI / 180, aspect, .25f, 400);
+        Mat.look(view, eyeX, eyeY, eyeZ, followX, followY + 1.32f, followZ);
+        Mat.mul(vp, projection, view);
+        cloth.shape(man.hip, man.knee, man.dragX, man.dragZ);
+        skirt.send();
+
+        use(solid);
+        GLES20.glUniform3f(solid.eye, eyeX, eyeY, eyeZ);
+        GLES20.glUniform3f(solid.sun, SUN[0], SUN[1], SUN[2]);
+        for (int i = 0; i < mesh.length; i++) put(solid, mesh[i], man.part[i]);
+        put(solid, skirt, man.part[Soldier.PELVIS]);
+        put(solid, plateSides, still);
+
+        use(ground);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture);
+        GLES20.glUniform1i(ground.picture, 0);
+        GLES20.glUniform1f(ground.half, HALF);
+        if (man.y > -.3f) {                                            // his shadow is the plate itself, drawn darker
+            GLES20.glUniform1f(ground.light, .62f);
+            for (int i = 0; i <= mesh.length; i++) {
+                Mat.mul(tmp, flat, man.part[i < mesh.length ? i : Soldier.PELVIS]);
+                put(ground, i < mesh.length ? mesh[i] : skirt, tmp);
+            }
+        }
+        GLES20.glUniform1f(ground.light, 1);
+        put(ground, plateTop, still);
+
+        if (used > 1) {
+            shapeStreak();
+            streakMesh.send();
+            use(glow);
+            GLES20.glEnable(GLES20.GL_BLEND);
+            GLES20.glDepthMask(false);
+            put(glow, streakMesh, still);
+            GLES20.glDepthMask(true);
+            GLES20.glDisable(GLES20.GL_BLEND);
+        }
+    }
+
+    private void use(Look look) {
+        GLES20.glUseProgram(look.id);
+        GLES20.glUniformMatrix4fv(look.camera, 1, false, vp, 0);
+    }
+
+    private static void put(Look look, Mesh m, float[] where) {
+        GLES20.glUniformMatrix4fv(look.where, 1, false, where, 0);
+        m.draw();
+    }
+
+    /** A shader program and the slots its inputs go in. */
+    private static final class Look {
+        final int id = GLES20.glCreateProgram(), camera, where, eye, sun, picture, half, light;
+
+        Look(String fragment) {
+            GLES20.glAttachShader(id, shader(GLES20.GL_VERTEX_SHADER, VERTEX));
+            GLES20.glAttachShader(id, shader(GLES20.GL_FRAGMENT_SHADER, fragment));
+            GLES20.glBindAttribLocation(id, 0, "aP");
+            GLES20.glBindAttribLocation(id, 1, "aN");
+            GLES20.glBindAttribLocation(id, 2, "aC");
+            GLES20.glLinkProgram(id);
+            int[] ok = new int[1];
+            GLES20.glGetProgramiv(id, GLES20.GL_LINK_STATUS, ok, 0);
+            if (ok[0] == 0) throw new RuntimeException("Shader link: " + GLES20.glGetProgramInfoLog(id));
+            camera = slot("uVP"); where = slot("uM"); eye = slot("uEye"); sun = slot("uSun");
+            picture = slot("uT"); half = slot("uHalf"); light = slot("uLight");
+        }
+
+        private int slot(String name) { return GLES20.glGetUniformLocation(id, name); }
+    }
+
+    private static int shader(int type, String source) {
+        int id = GLES20.glCreateShader(type);
+        GLES20.glShaderSource(id, source);
+        GLES20.glCompileShader(id);
+        int[] ok = new int[1];
+        GLES20.glGetShaderiv(id, GLES20.GL_COMPILE_STATUS, ok, 0);
+        if (ok[0] == 0) throw new RuntimeException("Shader compile: " + GLES20.glGetShaderInfoLog(id));
+        return id;
+    }
+
+    /** One 8 m tile of the baseplate: a thin line every metre and a thicker one around the tile. */
+    private static int gridTexture() {
+        int n = 512, metre = n / 8;
+        ByteBuffer px = ByteBuffer.allocateDirect(n * n * 3).order(ByteOrder.nativeOrder());
+        for (int y = 0; y < n; y++) {
+            for (int x = 0; x < n; x++) {
+                int edge = Math.min(Math.min(x, n - 1 - x), Math.min(y, n - 1 - y));
+                int mx = x % metre, my = y % metre, line = Math.min(Math.min(mx, metre - 1 - mx), Math.min(my, metre - 1 - my));
+                int c = edge < 2 ? 205 : line < 1 ? 168 : 146;
+                px.put(y * n * 3 + x * 3, (byte) c).put(y * n * 3 + x * 3 + 1, (byte) (c + 3)).put(y * n * 3 + x * 3 + 2, (byte) (c + 6));
+            }
+        }
+        int[] id = new int[1];
+        GLES20.glGenTextures(1, id, 0);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, id[0]);
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGB, n, n, 0, GLES20.GL_RGB, GLES20.GL_UNSIGNED_BYTE, px);
+        GLES20.glGenerateMipmap(GLES20.GL_TEXTURE_2D);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR_MIPMAP_LINEAR);
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+        String extras = GLES20.glGetString(GLES20.GL_EXTENSIONS);
+        if (extras != null && extras.contains("texture_filter_anisotropic")) GLES20.glTexParameterf(GLES20.GL_TEXTURE_2D, 0x84FE, 8);
+        return id[0];
+    }
+}
+'''
+
+// ======== the soldier model ========
+game[code + 'Body.java'] = '''\
+package com.legionary.game;
+
+import static com.legionary.game.Geo.r;
+import static com.legionary.game.Geo.sweep;
+import static com.legionary.game.Mat.cos;
+import static com.legionary.game.Mat.lerp;
+import static com.legionary.game.Mat.sin;
+
+/** Models each part of the legionary around the joint it turns on. Y is up, Z is forward, +X is his left. */
+final class Body {
+    static final int STEEL = 0xB9C2CC, BLADE = 0xDCE3EA, BRASS = 0xDDAE4E, RED = 0xA91F1F, DARK_RED = 0x7E1515,
+            LEATHER = 0x5C3721, TAN = 0x93613A, SKIN = 0xD09A76, WOOD = 0x80562F, BONE = 0xE4D8BC, HAIR = 0x33221A, GOLD = 0xE9BC4B;
+
+    private Body() {}
+
+    // ---------------------------------------------------------------- torso
+    private static final float[][] GIRTH = {
+            {-.07f, .148f, .110f}, {.05f, .150f, .112f}, {.15f, .164f, .121f}, {.25f, .178f, .129f}, {.34f, .182f, .130f}, {.44f, .130f, .098f}};
+
+    /** Outline of the torso at a height, grown by the thickness of whatever sits on it. */
+    private static float[] girth(float y, float grow) {
+        int i = 0;
+        while (i < GIRTH.length - 2 && y > GIRTH[i + 1][0]) i++;
+        float t = (y - GIRTH[i][0]) / (GIRTH[i + 1][0] - GIRTH[i][0]);
+        return r(y, lerp(GIRTH[i][1], GIRTH[i + 1][1], t) + grow, lerp(GIRTH[i][2], GIRTH[i + 1][2], t) + grow, 0, 0, 2.4f);
+    }
+
+    static Geo chest() {
+        Geo g = new Geo().color(RED, 0);
+        g.loft(24, girth(-.07f, 0), girth(.15f, 0), girth(.34f, 0), girth(.44f, 0), r(.47f, .07f, .07f));
+        for (int i = 0; i < 7; i++) {                              // girdle plates
+            float y = -.055f + i * .052f;
+            g.color(STEEL, .85f).loft(36, girth(y, .001f), girth(y, .013f), girth(y, .013f), girth(y + .012f, .014f), girth(y + .058f, .004f));
+            for (int s = -1; s <= 1; s += 2) {                     // brass hooks, front and back
+                float z = girth(y + .03f, .012f)[2];
+                g.color(BRASS, .9f).box(s * .020f, y + .031f, z, .006f, .011f, .005f).box(s * .020f, y + .031f, -z, .006f, .011f, .005f);
+            }
+        }
+        float[] lip = girth(.305f, .017f);
+        g.color(STEEL, .85f).loft(36, girth(.305f, .002f), lip, lip, girth(.36f, .013f), r(.41f, .158f, .117f, 0, 0, 2.3f), r(.445f, .112f, .094f), r(.455f, .096f, .080f));
+        for (int s = -1; s <= 1; s += 2) {                         // plates over each shoulder
+            strap(g, s * .092f, .139f, .154f);
+            strap(g, s * .131f, .124f, .150f);
+            strap(g, s * .168f, .100f, .143f);
+            for (int f = -1; f <= 1; f += 2) g.color(BRASS, .9f).ball(s * .131f, .372f, f * .149f, .011f, .011f, .006f);
+        }
+        g.color(RED, 0).loft(24, r(.436f, .092f, .080f), r(.452f, .104f, .094f), r(.474f, .096f, .088f), r(.492f, .066f, .066f));  // scarf
+        g.ball(0, .440f, .098f, .024f, .018f, .016f);
+        return g;
+    }
+
+    private static void strap(Geo g, float x, float ry, float rz) {
+        float[][][] out = new float[13][2][], in = new float[13][2][];
+        for (int i = 0; i < 13; i++) {
+            float a = (i / 6f - 1) * 1.38f, s = sin(a), c = cos(a);
+            for (int j = 0; j < 2; j++) {
+                float px = x + (j - .5f) * .041f;
+                out[i][j] = r(px, .335f + ry * c, rz * s);
+                in[i][j] = r(px, .335f + (ry - .010f) * c, (rz - .010f) * s);
+            }
+        }
+        g.slab(out, in, STEEL, .85f, STEEL, .5f, STEEL, .5f);
+    }
+
+    static Geo pelvis() {
+        Geo g = new Geo().color(DARK_RED, 0);
+        g.loft(24, r(-.12f, 0, 0), r(-.11f, .11f, .085f), r(-.02f, .146f, .108f), r(.08f, .148f, .110f));
+        float[] low = r(.010f, .161f, .123f, 0, 0, 2.4f), high = r(.056f, .161f, .123f, 0, 0, 2.4f);
+        g.color(LEATHER, .1f).loft(36, r(.010f, .14f, .10f, 0, 0, 2.4f), low, low, high, high, r(.056f, .14f, .10f, 0, 0, 2.4f));
+        float[][] ring = sweep(24, 0, 360, r(.033f, .162f, .124f, 0, 0, 2.4f))[0];
+        for (int i = 0; i < 24; i++) {                             // belt plates
+            float[] a = ring[(i + 23) % 24], b = ring[i], c = ring[i + 1];
+            float yaw = (float) Math.toDegrees(Math.atan2(-(c[2] - a[2]), c[0] - a[0]));
+            g.at(b[0], b[1], b[2], yaw, 0, 0).color(BRASS, .9f).box(0, 0, 0, i == 0 ? .021f : .013f, i == 0 ? .021f : .016f, .004f);
+        }
+        g.at(-.212f, .000f, .004f, 0, 14, -3);                     // scabbard on the right hip
+        g.color(LEATHER, .15f).loft(14, r(-.47f, 0, 0), r(-.455f, .008f, .012f), r(-.40f, .013f, .029f), r(-.2f, .014f, .031f), r(.03f, .015f, .033f), r(.032f, 0, 0));
+        for (float y : new float[]{-.44f, -.40f, -.16f, .005f}) {
+            float w = y < -.42f ? .013f : .033f;
+            g.color(BRASS, .9f).loft(14, r(y, .010f, w - .006f), r(y, .0175f, w + .002f), r(y, .0175f, w + .002f), r(y + .022f, .0175f, w + .003f), r(y + .022f, .0175f, w + .003f), r(y + .022f, .010f, w - .006f));
+        }
+        return g;
+    }
+
+    // ---------------------------------------------------------------- arms
+    static Geo pad() {
+        Geo g = new Geo().color(RED, 0);
+        g.loft(18, r(-.185f, .050f, .052f), r(-.188f, .068f, .072f), r(-.10f, .063f, .069f), r(0, .05f, .05f));            // sleeve
+        float[] rim = r(-.014f, .094f, .103f);
+        g.color(STEEL, .85f).loft(24, r(.079f, 0, 0), r(.072f, .038f, .044f), r(.048f, .072f, .080f), r(.016f, .089f, .098f), rim, rim, r(-.014f, .080f, .088f));
+        for (int i = 0; i < 3; i++) {
+            float y = -.045f - i * .031f, w = .094f - i * .003f;
+            float[] lip = r(y, w, w + .008f);
+            g.loft(24, r(y, w - .012f, w - .004f), lip, lip, r(y + .036f, w - .007f, w + .001f));
+        }
+        return g;
+    }
+
+    static Geo arm() {
+        return new Geo().color(SKIN, 0).loft(16, r(.02f, .044f, .047f), r(-.06f, .049f, .054f), r(-.14f, .048f, .052f), r(-.22f, .040f, .042f), r(-.28f, .036f, .038f))
+                .ball(0, -.28f, 0, .038f, .040f, .040f);
+    }
+
+    private static final float[][] FOREARM = {r(.01f, .035f, .037f), r(-.05f, .042f, .045f), r(-.12f, .039f, .041f), r(-.20f, .029f, .033f), r(-.25f, .025f, .031f), r(-.30f, .024f, .030f)};
+
+    static Geo forearm() {
+        Geo g = new Geo().color(SKIN, 0).loft(16, FOREARM);
+        g.color(LEATHER, .1f);
+        wrap(g, FOREARM, -.235f, .145f, .0045f, 5);
+        g.color(BRASS, .8f);
+        wrap(g, FOREARM, -.222f, .010f, .007f, 1);
+        wrap(g, FOREARM, -.112f, .010f, .007f, 1);
+        return g;
+    }
+
+    /** A closed hand around a grip that runs along Y. */
+    private static void fist(Geo g) {
+        g.color(SKIN, 0);
+        for (int i = 0; i < 4; i++) g.ball(0, -.031f + i * .0205f, .007f, .033f, .0125f, .033f);
+        g.ball(0, 0, -.022f, .029f, .043f, .022f).ball(.020f, .020f, .032f, .012f, .024f, .011f);
+    }
+
+    // ---------------------------------------------------------------- head
+    static Geo head() {
+        Geo g = new Geo().color(SKIN, 0);
+        g.loft(16, r(-.04f, .056f, .058f), r(.03f, .049f, .053f), r(.10f, .050f, .056f));
+        g.loft(28, r(.068f, 0, 0, 0, .070f), r(.071f, .022f, .020f, 0, .068f), r(.082f, .039f, .040f, 0, .053f), r(.098f, .051f, .060f, 0, .036f),
+                r(.118f, .058f, .074f, 0, .024f), r(.142f, .063f, .083f, 0, .017f), r(.165f, .067f, .088f, 0, .013f), r(.190f, .069f, .091f, 0, .011f), r(.250f, .068f, .090f, 0, .009f));
+        g.loft(10, r(.147f, .006f, .004f, 0, .100f), r(.152f, .0135f, .016f, 0, .104f), r(.160f, .0115f, .017f, 0, .105f), r(.182f, .0075f, .010f, 0, .100f), r(.202f, .0070f, .007f, 0, .097f));
+        for (int s = -1; s <= 1; s += 2) {
+            g.color(0xF2EFE8, .1f).ball(s * .026f, .186f, .0905f, .0120f, .0068f, .0085f);
+            g.color(0x3A2415, .2f).ball(s * .0255f, .186f, .0965f, .0052f, .0056f, .0045f);
+            g.at(0, 0, 0, 0, 0, s * -4).color(HAIR, 0).box(s * .027f, .2000f, .0945f, .0145f, .0032f, .0050f).at(0, 0, 0);
+        }
+        g.color(0x9A5546, 0).box(0, .1265f, .0950f, .0165f, .0024f, .0050f);
+
+        // helmet: bowl, rim, brow guard, neck guard, cheek guards
+        g.color(STEEL, .9f).loft(32, r(.206f, .082f, .104f, 0, .008f), r(.240f, .0815f, .103f, 0, .008f), r(.268f, .073f, .091f, 0, .008f), r(.290f, .057f, .071f, 0, .008f), r(.305f, .034f, .042f, 0, .008f), r(.311f, 0, 0, 0, .008f));
+        float[] a = r(.203f, .0855f, .1075f, 0, .008f), b = r(.216f, .0855f, .1075f, 0, .008f);
+        g.color(BRASS, .9f).loft(32, r(.203f, .078f, .10f, 0, .008f), a, a, b, b, r(.216f, .078f, .10f, 0, .008f));
+        shell(g, 16, -72, 72, .005f, BRASS, BRASS, r(.219f, .086f, .108f, 0, .008f), r(.211f, .101f, .127f, 0, .008f));
+        shell(g, 20, 96, 264, .004f, STEEL, BRASS, r(.207f, .083f, .105f, 0, .008f), r(.165f, .083f, .103f, 0, .006f), r(.136f, .087f, .105f, 0, .004f), r(.126f, .096f, .118f, 0, .002f), r(.112f, .116f, .158f, 0, -.002f));
+        for (int s = -1; s <= 1; s += 2)
+            shell(g, 8, s * 41, s * 101, .004f, STEEL, BRASS, r(.206f, .080f, .102f, 0, .008f), r(.168f, .078f, .099f, 0, .011f), r(.134f, .072f, .091f, 0, .016f), r(.104f, .062f, .078f, 0, .025f), r(.084f, .050f, .062f, 0, .037f));
+
+        // horsehair crest, front to back, one tuft at a time
+        int n = 34;
+        for (int i = 0; i < n; i++) {
+            g.shade(0xC22020, i % 2 == 0 ? 1.12f : .80f, .05f).grid(new float[][][]{tuft(i / (float) n, 1), tuft((i + 1) / (float) n, 1)}, false);
+            g.color(BRASS, .8f).grid(new float[][][]{tuft(i / (float) n, 0), tuft((i + 1) / (float) n, 0)}, false);
+        }
+        g.color(0x8C1616, 0).grid(new float[][][]{tuft(0, 1), tuft(0, 2)}, false).grid(new float[][][]{tuft(1, 1), tuft(1, 2)}, false);
+        return g;
+    }
+
+    /** Cross-section of the crest: 1 = hair, 0 = its brass holder, 2 = squashed flat to close the ends. */
+    private static float[][] tuft(float t, int kind) {
+        float a = lerp(1.02f, -1.98f, t), ny = cos(a) / .092f, nz = sin(a) / .110f, l = Mat.len(ny, nz);
+        ny /= l; nz /= l;
+        float y = .222f + .092f * cos(a), z = .008f + .110f * sin(a);
+        float h = kind == 1 ? .062f + .042f * sin(Mat.PI * Math.min(1, t * 1.1f + .08f)) : kind == 0 ? .016f : 0, w = kind == 0 ? .012f : .0175f;
+        float[][] shape = {{-w, 0}, {-w * 1.15f, h * .5f}, {-w * .85f, h * .9f}, {0, h}, {w * .85f, h * .9f}, {w * 1.15f, h * .5f}, {w, 0}};
+        float[][] p = new float[shape.length][];
+        for (int i = 0; i < p.length; i++) p[i] = r(shape[i][0], y + ny * shape[i][1], z + nz * shape[i][1]);
+        return p;
+    }
+
+    /** Part of a lofted surface given some thickness. */
+    private static void shell(Geo g, int seg, float from, float to, float thick, int color, int rim, float[]... ring) {
+        float[][] in = new float[ring.length][];
+        for (int i = 0; i < ring.length; i++) in[i] = r(ring[i][0] - thick * .5f, ring[i][1] - thick, ring[i][2] - thick, ring[i][3], ring[i][4]);
+        g.slab(sweep(seg, from, to, ring), sweep(seg, from, to, in), color, .9f, color, .4f, rim, .9f);
+    }
+
+    // ---------------------------------------------------------------- legs
+    static Geo thigh() {
+        return new Geo().color(SKIN, 0).loft(18, r(.05f, .06f, .06f), r(0, .080f, .085f), r(-.10f, .079f, .085f), r(-.22f, .067f, .073f), r(-.34f, .053f, .057f), r(-.43f, .046f, .050f))
+                .ball(0, -.428f, .006f, .047f, .054f, .050f);
+    }
+
+    private static final float[][] SHIN = {r(.01f, .045f, .049f), r(-.05f, .047f, .052f, 0, -.004f), r(-.12f, .051f, .059f, 0, -.012f), r(-.20f, .046f, .053f, 0, -.011f), r(-.29f, .035f, .039f, 0, -.004f), r(-.37f, .029f, .033f, 0, 0), r(-.43f, .030f, .035f, 0, 0)};
+
+    static Geo shin() {
+        Geo g = new Geo().color(SKIN, 0).loft(18, SHIN);
+        g.color(LEATHER, .1f);
+        for (int i = 0; i < 4; i++) wrap(g, SHIN, -.415f + i * .044f, .017f, .004f, 1);
+        return g.box(0, -.335f, .0365f, .006f, .085f, .003f).box(0, -.335f, -.0405f, .006f, .085f, .003f);
+    }
+
+    private static final float[][] FOOT = {r(-.066f, 0, 0, 0, .046f), r(-.059f, .021f, .026f, 0, .046f), r(-.030f, .033f, .046f, 0, .030f), r(.010f, .036f, .046f, 0, .029f), r(.050f, .038f, .033f, 0, .042f),
+            r(.090f, .043f, .022f, 0, .053f), r(.125f, .046f, .016f, 0, .059f), r(.158f, .041f, .012f, 0, .063f), r(.178f, .027f, .008f, 0, .067f), r(.184f, 0, 0, 0, .068f)};
+
+    static Geo foot() {
+        Geo g = new Geo().at(0, 0, 0, 0, 90, 0).color(SKIN, 0).loft(18, FOOT);
+        g.color(LEATHER, .1f).loft(18, r(-.074f, 0, 0, 0, .079f), r(-.070f, .020f, .006f, 0, .079f, 3), r(-.035f, .036f, .0065f, 0, .079f, 3), r(.040f, .037f, .0065f, 0, .079f, 3),
+                r(.115f, .051f, .0065f, 0, .079f, 3), r(.160f, .045f, .0065f, 0, .079f, 3), r(.188f, .024f, .006f, 0, .079f, 3), r(.192f, 0, 0, 0, .079f));
+        for (float z : new float[]{-.050f, -.012f, .030f, .066f, .102f}) wrap(g, FOOT, z, .017f, .0035f, 1);
+        return g.box(0, .055f, .018f, .006f, .055f, .004f);
+    }
+
+    /** A band around a lofted limb, following its shape. */
+    private static void wrap(Geo g, float[][] limb, float y, float tall, float grow, int steps) {
+        float[][] k = new float[steps + 5][];
+        for (int i = 0; i <= steps; i++) k[i + 2] = at(limb, y + tall * i / steps, grow);
+        k[0] = at(limb, y, -.002f);
+        k[1] = k[2];
+        k[steps + 3] = k[steps + 2];
+        k[steps + 4] = at(limb, y + tall, -.002f);
+        g.loft(18, k);
+    }
+
+    private static float[] at(float[][] limb, float y, float grow) {
+        boolean up = limb[1][0] > limb[0][0];
+        int i = 0;
+        while (i < limb.length - 2 && (up ? y > limb[i + 1][0] : y < limb[i + 1][0])) i++;
+        float[] a = limb[i], b = limb[i + 1];
+        float t = (y - a[0]) / (b[0] - a[0]), ca = a.length > 4 ? a[4] : 0, cb = b.length > 4 ? b[4] : 0;
+        return r(y, lerp(a[1], b[1], t) + grow, lerp(a[2], b[2], t) + grow, 0, lerp(ca, cb, t));
+    }
+
+    // ---------------------------------------------------------------- gear
+    static Geo sword() {
+        Geo g = new Geo();
+        fist(g);
+        g.color(BONE, .1f).loft(14, r(-.056f, .014f, .016f), r(-.035f, .017f, .019f), r(-.012f, .014f, .016f), r(.012f, .017f, .019f), r(.034f, .014f, .016f), r(.052f, .017f, .019f));
+        g.color(WOOD, .2f).ball(0, -.074f, 0, .026f, .023f, .029f);
+        g.loft(18, r(.048f, .010f, .014f), r(.051f, .022f, .040f), r(.064f, .024f, .043f), r(.073f, .019f, .036f), r(.074f, 0, 0));
+        float[] low = r(.073f, .019f, .037f), high = r(.079f, .019f, .037f);
+        g.color(BRASS, .9f).loft(18, low, low, high, high, r(.079f, 0, 0));
+        float[][] cut = {{.078f, .0270f, .0048f}, {.17f, .0250f, .0046f}, {.28f, .0230f, .0044f}, {.40f, .0250f, .0042f}, {.49f, .0262f, .0038f}, {.54f, .0170f, .0030f}, {.590f, 0, 0}};
+        float[][][] p = new float[cut.length][][];
+        for (int i = 0; i < cut.length; i++) {
+            float y = cut[i][0], w = cut[i][1], t = cut[i][2];
+            float[] edge = r(0, y, w), ridge = r(t, y, 0), back = r(0, y, -w), other = r(-t, y, 0);
+            p[i] = new float[][]{edge, ridge, ridge, back, back, other, other, edge};
+        }
+        return g.color(BLADE, 1).grid(p, false);
+    }
+
+    private static final float BEND = .40f, AXIS = -.35f;   // the scutum is part of a cylinder standing behind it
+
+    static Geo shield() {
+        Geo g = new Geo().at(0, 0, -.004f, 0, 0, 90);
+        fist(g);
+        g.color(WOOD, .1f).loft(10, r(-.17f, 0, 0), r(-.17f, .012f, .012f), r(.17f, .012f, .012f), r(.17f, 0, 0)).at(0, 0, 0);
+        g.slab(tube(-52, 52, -.505f, .505f, 0), tube(-52, 52, -.505f, .505f, -.012f), RED, .10f, WOOD, .05f, BRASS, .8f);
+        for (int s = -1; s <= 1; s += 2) {                         // brass edging
+            g.slab(tube(-53, 53, s * .500f - .011f, s * .500f + .011f, .005f), tube(-53, 53, s * .500f - .011f, s * .500f + .011f, -.017f), BRASS, .9f, BRASS, .6f, BRASS, .9f);
+            g.slab(tube(s * 51, s * 53.6f, -.505f, .505f, .005f), tube(s * 51, s * 53.6f, -.505f, .505f, -.017f), BRASS, .9f, BRASS, .6f, BRASS, .9f);
+            g.color(GOLD, .25f).grid(tube(-42, 42, s * .436f - .006f, s * .436f + .006f, .003f), false);
+            for (int k = -1; k <= 1; k += 2) {                     // lightning and wings, mirrored into each corner
+                line(g, s, k, .287f, 0, .287f, .436f, .012f, .012f);
+                line(g, s, k, .040f, .100f, .086f, .238f, .012f, .018f);
+                line(g, s, k, .090f, .226f, .052f, .246f, .015f, .015f);
+                line(g, s, k, .056f, .238f, .108f, .352f, .018f, .012f);
+                line(g, s, k, .102f, .340f, .124f, .396f, .046f, .001f);
+                for (int i = 0; i < 4; i++) line(g, s, k, .092f, .018f + i * .020f, .262f - i * .020f, .030f + i * .062f, .020f, .006f);
+            }
+            line(g, 1, s, 0, .10f, 0, .345f, .012f, .012f);
+            line(g, 1, s, 0, .335f, 0, .405f, .046f, .001f);
+        }
+        g.color(BRASS, .9f).grid(tube(-14.5f, 14.5f, -.105f, .105f, .004f), false);
+        g.at(0, 0, .052f, 0, 90, 0).loft(28, r(0, .086f, .086f), r(.004f, .086f, .086f), r(.004f, .086f, .086f), r(.007f, .074f, .074f), r(.022f, .070f, .070f), r(.044f, .053f, .053f), r(.058f, .028f, .028f), r(.063f, 0, 0));
+        return g.at(0, 0, 0);
+    }
+
+    private static float[][][] tube(float from, float to, float low, float high, float out) {
+        return sweep(Math.max(2, (int) (Math.abs(to - from) / 4)), from, to, r(low, BEND + out, BEND + out, 0, AXIS), r(high, BEND + out, BEND + out, 0, AXIS));
+    }
+
+    /** A painted stroke on the shield face. x is measured around the curve; sx and sy mirror it. */
+    private static void line(Geo g, float sx, float sy, float x0, float y0, float x1, float y1, float w0, float w1) {
+        float dx = x1 - x0, dy = y1 - y0, l = Mat.len(dx, dy), nx = -dy / l, ny = dx / l;
+        float[][][] p = new float[5][2][];
+        for (int i = 0; i < 5; i++) {
+            float t = i / 4f, w = lerp(w0, w1, t) * .5f;
+            for (int j = 0; j < 2; j++) {
+                float k = j == 0 ? w : -w, a = sx * (x0 + dx * t + nx * k) / BEND;
+                p[i][j] = r((BEND + .0035f) * sin(a), sy * (y0 + dy * t + ny * k), AXIS + (BEND + .0035f) * cos(a));
+            }
+        }
+        g.color(GOLD, .25f).grid(p, false);
+    }
+}
+'''
+
+// ======== moving tunic ========
+game[code + 'Skirt.java'] = '''\
+package com.legionary.game;
+
+import static com.legionary.game.Mat.cos;
+import static com.legionary.game.Mat.lerp;
+import static com.legionary.game.Mat.sin;
+
+/** Tunic and leather strips below the belt. Rebuilt every frame so the legs push them out. */
+final class Skirt {
+    private static final int COLS = 36, ROWS = 6;
+    private static final float TOP = .004f, STEP = .066f;
+    final Geo geo = new Geo();
+    private final float[][][] cloth = new float[ROWS][COLS + 1][3], hem = {cloth[ROWS - 2], new float[COLS + 1][3]};
+    private final float[][][] strip = new float[4][2][3], tip = {strip[3], new float[2][3]};
+    private final float[] reach = new float[COLS], soft = new float[COLS], last = new float[COLS], depth = new float[COLS];
+
+    /** hip and knee are {left, right} points seen from the pelvis; drag is how far the air blows the cloth. */
+    void shape(float[][] hip, float[][] knee, float dragX, float dragZ) {
+        java.util.Arrays.fill(depth, TOP);
+        for (int i = 0; i < ROWS; i++) {
+            if (i == 0) {
+                spread(depth, 0, hip, knee, 0, 0);
+            } else {
+                // the cloth keeps its length: where a leg pushes it out, it hangs less far down
+                System.arraycopy(soft, 0, last, 0, COLS);
+                spread(depth, STEP * .8f, hip, knee, dragX, dragZ);
+                for (int j = 0; j < COLS; j++) {
+                    float out = soft[j] - last[j];
+                    depth[j] -= (float) Math.sqrt(Math.max(STEP * STEP - out * out, STEP * STEP * .10f));
+                }
+                spread(depth, 0, hip, knee, dragX, dragZ);
+                for (int j = 0; j < COLS; j++) soft[j] = Math.min(soft[j], last[j] + STEP);
+            }
+            for (int j = 0; j <= COLS; j++) {
+                int k = j % COLS;
+                float a = Mat.TAU * j / COLS, d = soft[k] + (i == 0 ? 0 : .0045f * (k % 2 == 0 ? 1 : -1) * i / ROWS);
+                cloth[i][j][0] = d * sin(a); cloth[i][j][1] = depth[k]; cloth[i][j][2] = d * cos(a);
+                if (i > 0) for (int leg = 0; leg < 2; leg++) lift(cloth[i][j], hip[leg], knee[leg]);
+            }
+        }
+        geo.clear();
+        geo.color(Body.RED, 0).grid(cloth, true);
+        for (int j = 0; j <= COLS; j++) {                           // gold hem
+            for (int c = 0; c < 3; c++) {
+                float lo = cloth[ROWS - 1][j][c], hi = cloth[ROWS - 2][j][c], grow = c == 1 ? 0 : lo * .012f;
+                hem[1][j][c] = lo + grow;
+                cloth[ROWS - 2][j][c] = lerp(lo, hi, .20f) + grow;
+            }
+        }
+        geo.color(Body.GOLD, .2f).grid(hem, true);
+        for (int j = 0; j < COLS; j += 2) {
+            for (int i = 0; i < 4; i++) band(strip[i], i, j, 1);
+            geo.shade(Body.TAN, j % 4 == 0 ? 1.05f : .88f, .08f).grid(strip, false);
+            band(tip[1], 3, j, .72f);
+            float[] a = tip[1][0], b = tip[1][1];
+            a[1] -= .022f; b[1] -= .022f;
+            geo.color(Body.BRASS, .9f).grid(tip, false);
+        }
+    }
+
+    /** Works out how far the cloth reaches all the way round, without sudden steps between neighbours. */
+    private void spread(float[] y, float below, float[][] hip, float[][] knee, float dragX, float dragZ) {
+        for (int j = 0; j < COLS; j++) reach[j] = radius(Mat.TAU * j / COLS, y[j] - below, hip, knee, dragX, dragZ);
+        for (int pass = 0; pass < 2 * COLS; pass++) {
+            int j = pass % COLS, k = COLS - 1 - j;
+            reach[j] = Math.max(reach[j], reach[(j + COLS - 1) % COLS] - .055f);
+            reach[k] = Math.max(reach[k], reach[(k + 1) % COLS] - .055f);
+        }
+        for (int j = 0; j < COLS; j++) soft[j] = reach[j] * .6f + (reach[(j + 1) % COLS] + reach[(j + COLS - 1) % COLS]) * .2f;
+    }
+
+    /** Keeps a point of the cloth outside a thigh: on top of a raised one, around a lowered one. */
+    private static void lift(float[] p, float[] hip, float[] knee) {
+        float bx = knee[0] - hip[0], by = knee[1] - hip[1], bz = knee[2] - hip[2], h = Mat.len(bx, bz), l = (float) Math.sqrt(h * h + by * by);
+        float px = p[0] - hip[0], pz = p[2] - hip[2], raised = Mat.ease(.50f, .80f, h / l);
+        if (raised > 0) {
+            float along = (px * bx + pz * bz) / h, side = (px * bz - pz * bx) / h, u = Math.min(along / h, 1), w = lerp(.093f, .060f, u) + .012f;
+            if (along > 0 && along < h + .06f && Math.abs(side) < w) {
+                float top = hip[1] + by * u + (float) Math.sqrt(w * w - side * side) * l / h;
+                if (p[1] < top) p[1] = lerp(p[1], top, raised);
+            }
+        }
+        float u = Mat.clamp((px * bx + (p[1] - hip[1]) * by + pz * bz) / (l * l), 0, 1);
+        float cx = hip[0] + bx * u, cy = hip[1] + by * u, cz = hip[2] + bz * u, dx = p[0] - cx, dy = p[1] - cy, dz = p[2] - cz;
+        float d = (float) Math.sqrt(dx * dx + dy * dy + dz * dz), out = lerp(.093f, .060f, u) + .010f;
+        if (d < out && d > .004f) { p[0] = cx + dx / d * out; p[1] = cy + dy / d * out; p[2] = cz + dz / d * out; }
+    }
+
+    /** One row of a leather strip, lying just outside the cloth. */
+    private void band(float[][] o, int row, int j, float wide) {
+        float[] c = cloth[row][j], l = cloth[row][(j + COLS - 1) % COLS], r = cloth[row][j + 1];
+        float tx = r[0] - l[0], tz = r[2] - l[2], d = Mat.len(tx, tz), w = .0185f * wide / d, a = Mat.TAU * j / COLS;
+        for (int s = 0; s < 2; s++) {
+            float k = s == 0 ? -w : w;
+            o[s][0] = c[0] + .011f * sin(a) + tx * k; o[s][1] = c[1]; o[s][2] = c[2] + .011f * cos(a) + tz * k;
+        }
+    }
+
+    /** How far out the cloth sits in one direction: its own shape, or further if a thigh is there. */
+    private static float radius(float a, float y, float[][] hip, float[][] knee, float dragX, float dragZ) {
+        float s = sin(a), c = cos(a), t = Mat.clamp((TOP - y) / .33f, 0, 1);
+        float rx = lerp(.158f, .205f, t), rz = lerp(.120f, .176f, t);
+        float out = 1 / (float) Math.sqrt(s * s / (rx * rx) + c * c / (rz * rz)) + (dragX * s + dragZ * c) * t;
+        for (int i = 0; i < 2; i++) {
+            float fall = hip[i][1] - knee[i][1], u = fall > .03f ? Mat.clamp((hip[i][1] - y) / fall, 0, 1) : y < hip[i][1] ? 1 : 0;
+            float cx = lerp(hip[i][0], knee[i][0], u), cz = lerp(hip[i][2], knee[i][2], u), w = lerp(.090f, .062f, u) + .012f;
+            float along = s * cx + c * cz, off = cx * cx + cz * cz - along * along;
+            if (off < w * w) out = Math.max(out, along + (float) Math.sqrt(w * w - off));
+        }
+        return out;
+    }
+}
+'''
+
+// ======== mesh building ========
+game[code + 'Geo.java'] = '''\
+package com.legionary.game;
+
+import java.util.Arrays;
+
+/** Builds meshes in code. Every vertex is 10 floats: position, normal, colour, shine. */
+final class Geo {
+    static final int SIZE = 10;
+    float[] v = new float[SIZE * 512];
+    short[] index = new short[2048];
+    int verts, count;
+    private final float[] m = Mat.id(), q = new float[3], n = new float[3];
+    private float r = 1, g = 1, b = 1, shine;
+
+    void clear() { verts = count = 0; }
+
+    Geo color(int rgb, float shine) {
+        r = (rgb >> 16 & 255) / 255f; g = (rgb >> 8 & 255) / 255f; b = (rgb & 255) / 255f;
+        this.shine = shine;
+        return this;
+    }
+
+    /** Colour with a brightness, for folds and strands. */
+    Geo shade(int rgb, float light, float shine) {
+        color(rgb, shine);
+        r = Math.min(1, r * light); g = Math.min(1, g * light); b = Math.min(1, b * light);
+        return this;
+    }
+
+    Geo at(float x, float y, float z) { return at(x, y, z, 0, 0, 0); }
+
+    /** Where the next shapes go. Angles are degrees: turn left, tip forward, roll. */
+    Geo at(float x, float y, float z, float yaw, float pitch, float roll) {
+        float d = Mat.PI / 180;
+        Mat.place(m, x, y, z, yaw * d, pitch * d, roll * d);
+        return this;
+    }
+
+    int vert(float[] p, float nx, float ny, float nz) {
+        if ((verts + 1) * SIZE > v.length) v = Arrays.copyOf(v, v.length * 2);
+        int i = verts * SIZE;
+        Mat.point(q, m, p[0], p[1], p[2]);
+        v[i] = q[0]; v[i + 1] = q[1]; v[i + 2] = q[2];
+        Mat.dir(q, m, nx, ny, nz);
+        v[i + 3] = q[0]; v[i + 4] = q[1]; v[i + 5] = q[2];
+        v[i + 6] = r; v[i + 7] = g; v[i + 8] = b; v[i + 9] = shine;
+        return verts++;
+    }
+
+    void tri(int a, int b, int c) {
+        if (count + 3 > index.length) index = Arrays.copyOf(index, index.length * 2);
+        index[count++] = (short) a; index[count++] = (short) b; index[count++] = (short) c;
+    }
+
+    /** Skins a grid of points with smooth shading. A repeated row or column makes a hard edge. */
+    Geo grid(float[][][] p, boolean closed) {
+        int rows = p.length, cols = p[0].length, base = verts;
+        for (int i = 0; i < rows; i++) {
+            for (int j = 0; j < cols; j++) {
+                float[] o = p[i][j];
+                float[] up = side(o, i + 1 < rows ? p[i + 1][j] : o), dn = side(o, i > 0 ? p[i - 1][j] : o);
+                float[] rt = side(o, j + 1 < cols ? p[i][j + 1] : closed ? p[i][1] : o);
+                float[] lf = side(o, j > 0 ? p[i][j - 1] : closed ? p[i][cols - 2] : o);
+                if (!cross(rt, lf, up, dn)) {          // the tip of a dome: use the ring next to it
+                    float[][] near = p[i == 0 ? 1 : i - 1];
+                    cross(near[0], o, near[cols / 4], o);
+                    if (i == 0) { n[0] = -n[0]; n[1] = -n[1]; n[2] = -n[2]; }
+                }
+                vert(o, n[0], n[1], n[2]);
+            }
+        }
+        for (int i = 0; i + 1 < rows; i++) {
+            for (int j = 0; j + 1 < cols; j++) {
+                int a = base + i * cols + j;
+                tri(a, a + 1, a + cols);
+                tri(a + 1, a + cols + 1, a + cols);
+            }
+        }
+        return this;
+    }
+
+    private static float[] side(float[] o, float[] p) {
+        return Math.abs(o[0] - p[0]) + Math.abs(o[1] - p[1]) + Math.abs(o[2] - p[2]) < 1e-6f ? o : p;
+    }
+
+    private boolean cross(float[] a, float[] b, float[] c, float[] d) {
+        float ax = a[0] - b[0], ay = a[1] - b[1], az = a[2] - b[2];
+        float bx = c[0] - d[0], by = c[1] - d[1], bz = c[2] - d[2];
+        n[0] = ay * bz - az * by; n[1] = az * bx - ax * bz; n[2] = ax * by - ay * bx;
+        float l = (float) Math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (l < 1e-9f) { n[0] = 0; n[1] = 1; n[2] = 0; return false; }
+        n[0] /= l; n[1] /= l; n[2] /= l;
+        return true;
+    }
+
+    static float[] r(float... ring) { return ring; }
+
+    /** Points on a stack of ellipses. A ring is y, radius x, radius z, [centre x, centre z, squareness]. */
+    static float[][][] sweep(int seg, float from, float to, float[]... ring) {
+        float[][][] p = new float[ring.length][seg + 1][];
+        for (int i = 0; i < ring.length; i++) {
+            float[] k = ring[i];
+            float cx = k.length > 3 ? k[3] : 0, cz = k.length > 4 ? k[4] : 0, e = k.length > 5 ? 2 / k[5] : 1;
+            for (int j = 0; j <= seg; j++) {
+                double a = Math.toRadians(from + (to - from) * j / seg);
+                p[i][j] = new float[]{cx + k[1] * bend(Math.sin(a), e), k[0], cz + k[2] * bend(Math.cos(a), e)};
+            }
+        }
+        return p;
+    }
+
+    private static float bend(double s, float e) {
+        return (float) (Math.signum(s) * Math.pow(Math.abs(s), e));
+    }
+
+    /** A closed, rounded shape through a stack of rings. */
+    Geo loft(int seg, float[]... ring) { return grid(sweep(seg, 0, 360, ring), true); }
+
+    Geo ball(float x, float y, float z, float rx, float ry, float rz) {
+        float[][] k = new float[9][];
+        for (int i = 0; i < 9; i++) {
+            float a = Mat.PI * (i / 8f - .5f), c = i == 0 || i == 8 ? 0 : Mat.cos(a);
+            k[i] = r(y + ry * Mat.sin(a), rx * c, rz * c, x, z);
+        }
+        return loft(14, k);
+    }
+
+    /** A box from its centre and half sizes. */
+    Geo box(float x, float y, float z, float hx, float hy, float hz) {
+        for (int s = -1; s <= 1; s += 2) {
+            quad(x - hx, y - hy, z + s * hz, x + hx, y - hy, z + s * hz, x + hx, y + hy, z + s * hz, x - hx, y + hy, z + s * hz);
+            quad(x + s * hx, y - hy, z - hz, x + s * hx, y - hy, z + hz, x + s * hx, y + hy, z + hz, x + s * hx, y + hy, z - hz);
+            quad(x - hx, y + s * hy, z - hz, x + hx, y + s * hy, z - hz, x + hx, y + s * hy, z + hz, x - hx, y + s * hy, z + hz);
+        }
+        return this;
+    }
+
+    Geo quad(float... c) {
+        return grid(new float[][][]{{{c[0], c[1], c[2]}, {c[3], c[4], c[5]}}, {{c[9], c[10], c[11]}, {c[6], c[7], c[8]}}}, false);
+    }
+
+    /** A bent plate with a front, a back and a rim. */
+    Geo slab(float[][][] out, float[][][] in, int front, float frontShine, int back, float backShine, int rim, float rimShine) {
+        int last = out.length - 1, end = out[0].length - 1;
+        color(front, frontShine).grid(out, false);
+        color(back, backShine).grid(in, false);
+        color(rim, rimShine);
+        grid(new float[][][]{out[0], in[0]}, false);
+        grid(new float[][][]{out[last], in[last]}, false);
+        float[][] a = new float[last + 1][], b = new float[last + 1][], c = new float[last + 1][], d = new float[last + 1][];
+        for (int i = 0; i <= last; i++) { a[i] = out[i][0]; b[i] = in[i][0]; c[i] = out[i][end]; d[i] = in[i][end]; }
+        grid(new float[][][]{a, b}, false);
+        return grid(new float[][][]{c, d}, false);
+    }
+}
+'''
+
+// ======== mesh drawing ========
+game[code + 'Mesh.java'] = '''\
+package com.legionary.game;
+
+import android.opengl.GLES20;
+import java.nio.Buffer;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
+import java.nio.ShortBuffer;
+
+/** A mesh on the graphics chip. Call send() again after changing its Geo. */
+final class Mesh {
+    private final Geo geo;
+    private final int[] id = new int[2];
+    private final int use;
+    private FloatBuffer verts;
+    private ShortBuffer index;
+
+    Mesh(Geo geo, boolean moving) {
+        this.geo = geo;
+        use = moving ? GLES20.GL_DYNAMIC_DRAW : GLES20.GL_STATIC_DRAW;
+        GLES20.glGenBuffers(2, id, 0);
+        if (!moving) send();
+    }
+
+    void send() {
+        int floats = geo.verts * Geo.SIZE;
+        if (verts == null || verts.capacity() < floats) verts = ByteBuffer.allocateDirect(floats * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
+        if (index == null || index.capacity() < geo.count) index = ByteBuffer.allocateDirect(geo.count * 2).order(ByteOrder.nativeOrder()).asShortBuffer();
+        rewind(verts);
+        verts.put(geo.v, 0, floats);
+        rewind(verts);
+        rewind(index);
+        index.put(geo.index, 0, geo.count);
+        rewind(index);
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, id[0]);
+        GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, floats * 4, verts, use);
+        GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, id[1]);
+        GLES20.glBufferData(GLES20.GL_ELEMENT_ARRAY_BUFFER, geo.count * 2, index, use);
+    }
+
+    /** Goes through Buffer on purpose: the FloatBuffer version of clear() is missing on older phones. */
+    private static void rewind(Buffer b) { b.clear(); }
+
+    void draw() {
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, id[0]);
+        GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, id[1]);
+        GLES20.glVertexAttribPointer(0, 3, GLES20.GL_FLOAT, false, Geo.SIZE * 4, 0);
+        GLES20.glVertexAttribPointer(1, 3, GLES20.GL_FLOAT, false, Geo.SIZE * 4, 12);
+        GLES20.glVertexAttribPointer(2, 4, GLES20.GL_FLOAT, false, Geo.SIZE * 4, 24);
+        GLES20.glDrawElements(GLES20.GL_TRIANGLES, geo.count, GLES20.GL_UNSIGNED_SHORT, 0);
+    }
+}
+'''
+
+// ======== maths ========
+game[code + 'Mat.java'] = '''\
+package com.legionary.game;
+
+/** Number and 4x4 matrix helpers. Matrices are column-major, the way OpenGL wants them. */
+final class Mat {
+    static final float PI = (float) Math.PI, TAU = PI * 2;
+
+    private Mat() {}
+
+    static float sin(float a) { return (float) Math.sin(a); }
+    static float cos(float a) { return (float) Math.cos(a); }
+    static float len(float x, float y) { return (float) Math.sqrt(x * x + y * y); }
+    static float lerp(float a, float b, float t) { return a + (b - a) * t; }
+    static float clamp(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+    /** 0 below lo, 1 above hi, smooth in between. */
+    static float ease(float lo, float hi, float v) {
+        float t = clamp((v - lo) / (hi - lo), 0, 1);
+        return t * t * (3 - 2 * t);
+    }
+
+    static float toward(float v, float goal, float step) {
+        return v < goal ? Math.min(goal, v + step) : Math.max(goal, v - step);
+    }
+
+    /** Brings an angle into -PI..PI. */
+    static float wrap(float a) { return a - TAU * (float) Math.floor(a / TAU + .5f); }
+
+    static float[] id() {
+        float[] m = new float[16];
+        m[0] = m[5] = m[10] = m[15] = 1;
+        return m;
+    }
+
+    /** o = a * b. o must be a different array from a and b. */
+    static void mul(float[] o, float[] a, float[] b) {
+        for (int c = 0; c < 16; c += 4)
+            for (int r = 0; r < 4; r++)
+                o[c + r] = a[r] * b[c] + a[r + 4] * b[c + 1] + a[r + 8] * b[c + 2] + a[r + 12] * b[c + 3];
+    }
+
+    /** Position plus turn: yaw turns left, pitch tips forward, roll lifts the left side. */
+    static void place(float[] o, float x, float y, float z, float yaw, float pitch, float roll) {
+        float cy = cos(yaw), sy = sin(yaw), cx = cos(pitch), sx = sin(pitch), cz = cos(roll), sz = sin(roll);
+        o[0] = cy * cz + sy * sx * sz;  o[1] = cx * sz;  o[2] = -sy * cz + cy * sx * sz;  o[3] = 0;
+        o[4] = -cy * sz + sy * sx * cz; o[5] = cx * cz;  o[6] = sy * sz + cy * sx * cz;   o[7] = 0;
+        o[8] = sy * cx;                 o[9] = -sx;      o[10] = cy * cx;                 o[11] = 0;
+        o[12] = x; o[13] = y; o[14] = z; o[15] = 1;
+    }
+
+    static void point(float[] o, float[] m, float x, float y, float z) {
+        o[0] = m[0] * x + m[4] * y + m[8] * z + m[12];
+        o[1] = m[1] * x + m[5] * y + m[9] * z + m[13];
+        o[2] = m[2] * x + m[6] * y + m[10] * z + m[14];
+    }
+
+    static void dir(float[] o, float[] m, float x, float y, float z) {
+        o[0] = m[0] * x + m[4] * y + m[8] * z;
+        o[1] = m[1] * x + m[5] * y + m[9] * z;
+        o[2] = m[2] * x + m[6] * y + m[10] * z;
+    }
+
+    /** Undoes point() for a matrix made by place(). */
+    static void unpoint(float[] o, float[] m, float x, float y, float z) {
+        x -= m[12]; y -= m[13]; z -= m[14];
+        o[0] = m[0] * x + m[1] * y + m[2] * z;
+        o[1] = m[4] * x + m[5] * y + m[6] * z;
+        o[2] = m[8] * x + m[9] * y + m[10] * z;
+    }
+
+    static void norm(float[] a) {
+        float l = (float) Math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+        if (l < 1e-6f) { a[0] = 0; a[1] = 1; a[2] = 0; return; }
+        a[0] /= l; a[1] /= l; a[2] /= l;
+    }
+
+    /** A frame at p whose Y axis is y and whose Z axis leans as close to z as it can. */
+    static void frame(float[] o, float[] p, float[] y, float[] z) {
+        norm(y);
+        float d = y[0] * z[0] + y[1] * z[1] + y[2] * z[2];
+        z[0] -= y[0] * d; z[1] -= y[1] * d; z[2] -= y[2] * d;
+        norm(z);
+        o[0] = y[1] * z[2] - y[2] * z[1]; o[1] = y[2] * z[0] - y[0] * z[2]; o[2] = y[0] * z[1] - y[1] * z[0]; o[3] = 0;
+        o[4] = y[0]; o[5] = y[1]; o[6] = y[2]; o[7] = 0;
+        o[8] = z[0]; o[9] = z[1]; o[10] = z[2]; o[11] = 0;
+        o[12] = p[0]; o[13] = p[1]; o[14] = p[2]; o[15] = 1;
+    }
+
+    static void perspective(float[] o, float fovY, float aspect, float near, float far) {
+        float f = 1 / (float) Math.tan(fovY / 2);
+        java.util.Arrays.fill(o, 0);
+        o[0] = f / aspect; o[5] = f;
+        o[10] = (far + near) / (near - far); o[11] = -1;
+        o[14] = 2 * far * near / (near - far);
+    }
+
+    static void look(float[] o, float ex, float ey, float ez, float tx, float ty, float tz) {
+        float fx = tx - ex, fy = ty - ey, fz = tz - ez;
+        float l = (float) Math.sqrt(fx * fx + fy * fy + fz * fz);
+        fx /= l; fy /= l; fz /= l;
+        float sx = -fz, sz = fx, s = len(sx, sz);
+        sx /= s; sz /= s;
+        float ux = -sz * fy, uy = sz * fx - sx * fz, uz = sx * fy;
+        o[0] = sx; o[4] = 0;  o[8] = sz;   o[12] = -(sx * ex + sz * ez);
+        o[1] = ux; o[5] = uy; o[9] = uz;   o[13] = -(ux * ex + uy * ey + uz * ez);
+        o[2] = -fx; o[6] = -fy; o[10] = -fz; o[14] = fx * ex + fy * ey + fz * ez;
+        o[3] = 0; o[7] = 0; o[11] = 0; o[15] = 1;
+    }
+}
+'''
+
+// ======== app window ========
+game[code + 'MainActivity.java'] = '''\
+package com.legionary.game;
+
+import android.app.Activity;
+import android.opengl.GLSurfaceView;
+import android.os.Build;
+import android.os.Bundle;
+import android.view.View;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
+import android.widget.FrameLayout;
+import javax.microedition.khronos.egl.EGL10;
+import javax.microedition.khronos.egl.EGLConfig;
+import javax.microedition.khronos.egl.EGLDisplay;
+
+/** Full-screen landscape window: the 3D view with the touch controls on top. */
+public final class MainActivity extends Activity {
+    private GLSurfaceView screen;
+    private Hud hud;
+
+    @Override
+    protected void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        Window window = getWindow();
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (Build.VERSION.SDK_INT >= 28) {
+            WindowManager.LayoutParams p = window.getAttributes();
+            p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            window.setAttributes(p);
+        }
+        Controls controls = new Controls();
+        Game game = new Game(controls);
+        screen = new GLSurfaceView(this);
+        screen.setEGLContextClientVersion(2);
+        screen.setEGLConfigChooser(new SmoothEdges());
+        screen.setPreserveEGLContextOnPause(true);
+        screen.setRenderer(game);
+        hud = new Hud(this, controls, game);
+        FrameLayout root = new FrameLayout(this);
+        root.addView(screen);
+        root.addView(hud);
+        setContentView(root);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        screen.onResume();
+        hideBars();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        hud.releaseAll();
+        screen.onPause();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (focused) hideBars();
+        else hud.releaseAll();
+    }
+
+    @SuppressWarnings("deprecation")
+    private void hideBars() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+            WindowInsetsController bars = getWindow().getInsetsController();
+            if (bars != null) {
+                bars.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                bars.hide(WindowInsets.Type.systemBars());
+            }
+        } else {
+            getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+        }
+    }
+
+    /** Asks for 4x smoothed edges, and settles for less on phones that lack it. */
+    private static final class SmoothEdges implements GLSurfaceView.EGLConfigChooser {
+        @Override
+        public EGLConfig chooseConfig(EGL10 egl, EGLDisplay display) {
+            int[][] tries = {{24, 4}, {24, 2}, {16, 4}, {24, 0}, {16, 0}};      // depth bits, samples
+            for (int[] t : tries) {
+                int[] want = {EGL10.EGL_RED_SIZE, 8, EGL10.EGL_GREEN_SIZE, 8, EGL10.EGL_BLUE_SIZE, 8, EGL10.EGL_DEPTH_SIZE, t[0],
+                        EGL10.EGL_RENDERABLE_TYPE, 4, EGL10.EGL_SAMPLE_BUFFERS, t[1] > 0 ? 1 : 0, EGL10.EGL_SAMPLES, t[1], EGL10.EGL_NONE};
+                EGLConfig[] found = new EGLConfig[32];
+                int[] n = new int[1], red = new int[1];
+                if (!egl.eglChooseConfig(display, want, found, found.length, n)) continue;
+                for (int i = 0; i < n[0]; i++) {
+                    if (egl.eglGetConfigAttrib(display, found[i], EGL10.EGL_RED_SIZE, red) && red[0] == 8) return found[i];
+                }
+            }
+            throw new IllegalStateException("This phone has no usable OpenGL ES 2 screen format");
+        }
+    }
+}
+'''
+
+// ======== manifest and icon ========
+game['src/main/AndroidManifest.xml'] = '''\
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-feature android:glEsVersion="0x00020000" android:required="true"/>
+    <application
+        android:allowBackup="false"
+        android:appCategory="game"
+        android:icon="@mipmap/icon"
+        android:label="Legionary"
+        android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|navigation|uiMode|fontScale|layoutDirection|locale"
+            android:exported="true"
+            android:screenOrientation="sensorLandscape">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+'''
+
+game[res + 'mipmap-anydpi-v26/icon.xml'] = '''\
+<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/icon_back"/>
+    <foreground android:drawable="@drawable/icon_front"/>
+</adaptive-icon>
+'''
+
+game[res + 'drawable/icon_back.xml'] = '''\
+<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <gradient android:angle="270" android:startColor="#B5281F" android:endColor="#5C0E10"/>
+</shape>
+'''
+
+game[res + 'drawable/icon_front.xml'] = '''\
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <group android:pivotX="54" android:pivotY="54" android:scaleX="0.9" android:scaleY="0.9">
+        <path android:fillColor="#F6E7C6" android:pathData="M23.4,54.4 A31,31 0 0 1 77.6,37.2 L69.3,43.4 A21,21 0 0 0 33.4,55.6 Z"/>
+        <path android:strokeColor="#9C1F1B" android:strokeWidth="1.5" android:pathData="M33.9,49.2 L24.9,45.6 M37.3,43.6 L29.9,37.2 M42.3,39.3 L37.2,31 M48.4,36.8 L46,27.3 M55,36.3 L55.7,26.5 M61.5,37.9 L65.2,28.9 M66.5,41.1 L72.4,32.8"/>
+        <path android:fillColor="#E0B050" android:pathData="M35,58 A19,19 0 0 1 73,58 Z"/>
+        <path android:fillColor="#E0B050" android:pathData="M33,61 L44.5,61 C44,73 37,79 28.5,80.5 L26.5,76 C31,74 33,69 33,61 Z"/>
+        <path android:fillColor="#E0B050" android:pathData="M50,61 L65.5,61 C67,69 65.5,77 61.5,83.5 L54.5,80.5 C51.5,75 50,68 50,61 Z"/>
+        <path android:fillColor="#F3CB72" android:pathData="M33,57.5 L78,57.5 A2.4,2.4 0 0 1 78,62.3 L33,62.3 Z"/>
+    </group>
+</vector>
+'''
+
+game.each { path, text ->
+    def f = file(path)
+    f.parentFile.mkdirs()
+    f.setText(text, 'UTF-8')
+}
+
+// Test signing key. It stays the same so every new build installs over the last one. Make your own before publishing.
+def testKey = file('test-key.p12')
+testKey.bytes = Base64.mimeDecoder.decode('''
+MIIKEAIBAzCCCboGCSqGSIb3DQEHAaCCCasEggmnMIIJozCCBaoGCSqGSIb3DQEHAaCCBZsEggWXMIIFkzCCBY8GCyqGSIb3DQEMCgECoIIFQDCCBTwwZgYJ
+KoZIhvcNAQUNMFkwOAYJKoZIhvcNAQUMMCsEFD3/HqnBlz2RklnPJv2I84sQFZFVAgInEAIBIDAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQZVFQosxV
+/eE0Cc4G3QP5LQSCBNB/JY2HUHDxFsY4yBpgNMEVuB2dxoy5X+NiADBL6hL+IYw8FL81916g5D90lP5Jbn9cfLJ16M6WNWfYnTVIYKdf9/ZiHo5dDaMFifMa
+Ax8wgwI2ro/wF+qb9GDOZExNEtqEHYVKSPvzcBI7jnqGDCkx74gx6J2bCBtxtyWdG7CJky2mp9j7nA8rLCycOPhuXbQc2BUA8eUuum0K/aFTtLKDjw06cuZD
+aCuNmuGYbwB5ep7FsI+jIXbMxI3mhkZ5toScoh3r/bOYTwZncjdGmlRLgf3uV7BE3G1MHs0qt9Yi7JczH9koUtkrFipjGVSLQTWJCxtd9gosI9LelrcuVs7z
++0P+aoyLJ9XD9zPXA9eskZNyYq/cSxnh75BamcYfIS+50Bd7As1/hF5wDWx/SuPVgmZ+m/o2KE6al4vsNxY4VKRPy+c9eth9jfob5mq6UoEVLu/+RarWCwuA
+Gx5/ZHjNmwR0XXjPps8MP494knRuxs6QvD30WU28SWB8/rgfJI0+HlScihQop5o8Q5iy8PL8HdKl9eL9/ENAVNyq6EWRTQtxfTWGtj1buPVJmk9/HgLJZHVm
+faFUJLKnZGxlDeW9uMcf9D6s8l3OMDPSK6Cttkqo7Bkkfm59hIQk2I3DHNrRDuUOGWO1dcUsaTqnCOZpHJX0470ehSLj3Lk//m52khHz4aPmteWz89e9NYa3
+as84bCQYKsuEukCUXyq00R/OEpFn9bG06ObfjHRUlE4TjN8qNuA09wfFs2zxuFlwK6ATe5WkVnqhKxFjgB26B1qdRb58MJuk7bbalkqQTkosfi4L66CZanRQ
+9q0Sv0hOmjiG+4Z5bfQy0umXknichyvzSdHRfGVjZymEtbm2P1GyoG7Tkirx6ZsJM13vzLgYAkDeHTj830LpmYXSt2VyLC0ONDVWf8fMQvyw7OabPBVxN5Gq
+IyL4JcMebbM/rEMFBqcpoDw9AROeP+1DQAsl2fmc95AjDZXky0zU2PZQwGCcmnQgU879TvyUYddW+amekYj1EMWnMYLBjsuQ364B48zHkMk3+WKL8oj1Vbhr
+gjJohSFiNzI0Ff2/QwVEjtJzBek7pvpF3NBDDGMIA8dYR1SF/RM7r7cohmXq7Gc2XJ0/ompKlRY8U0n2tNSNceZMOWpjSWiri7zAQMfS7edQhRLzLkaSNCY2
+BjndoMg4anpz1lLWjTtkQmSg2wfviEEHCnOKR25LoECVaV/GvhEl5vWNvdZjc9+fUEQYuGrYO5XSP5f9g/FdNlqA3PhndeoWjALJSMXDlj5K97G/VKbiG0Yd
+5cPf/W13lb1vlGXPdYOXJwe/nsg+fvkn0nWG6+Lz1bwhDC74icRhOUD0RedREj+0mBIAPSJsljs0810pgNDTA0cEAxS/TormDP8ETeeGp3Bh/keeuGqLGxVr
+SZpvhs6dKooLxcwLgpJzVypCjiKIqDOKHYN94Xh2Spuw/s94CTmrvb7i4Rj7PT37ZYLwMb9AWY42Y9J2KUL7McT/OwL0w62l0hiB6u3CSO2vSwt2cyNg2ES4
+7efN7i0QCn/QOyLu8NLZOGXZ85wM71tpabkfISTm8DX/0hAOHfHX5lZ90OEmLiHmss7FB7p4sXtg0+yAfJlz7J311n4p4YiYg1hMSjE8MBcGCSqGSIb3DQEJ
+FDEKHggAdABlAHMAdDAhBgkqhkiG9w0BCRUxFAQSVGltZSAxNzk4MTk4NTk5NDkyMIID8QYJKoZIhvcNAQcGoIID4jCCA94CAQAwggPXBgkqhkiG9w0BBwEw
+ZgYJKoZIhvcNAQUNMFkwOAYJKoZIhvcNAQUMMCsEFBSPMMFtg3FrA4e2DWvw/EeS7BUaAgInEAIBIDAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQ6Kiv
+q/x0P31EOGDlW0qGUICCA2AJuWlk3/y3srSIdRYwr2gdE1OfQo+AJoO1kcoXjeiFVXBD91GnCe1uxiY/yIyNCG14dpqIecBYGSXIaO81++ZwZ0KSkunwnXAP
+KwI3iTUMnCLWsgQOHz6TaGS9kBIWeoZD+ZeEtv9X4e3unUvHvmYiFfj65ne0O7r5THBRKMadwf0sQxIRiYm/TjlmVHact5wRlOne/kRdZ9Klf+0SCly9VHsf
+2WjRk9iPfPc3cIHhu5egoGhrVvmhBdRP9NrsDGKiHIDiYbWAJByfYHxzfKhf51wrWnVoKUFkXXs7uT5Q4niedrXA/Bdj/kG4hMFfEO2E5yAMfLtxMPuyb8Ba
+rojbrrQv+c4eZ2SIVdqWhT45XtroP5jJT+IuiHK0B2QA3LfG4IgyzX/S0GhWMfHKLtTzznCV2W0oZosYfDiUN6/Fu7jke8GxUhfUCnBXhgHlxXjk4OS5kXxa
+s4nnLPuxFGyXuDZ09N1PsEOAiYMX3OqctR/1gcC98MVjYIawPft6ghj/l69sz8R0RtWQYX0XD63TdmMwzAPEDzwhQnxYfJ1jmmlA796dvc2VIJeqkKGuBedq
+OVFSR6DxsY0BmK9nOqNu+5gMnI7Rv+aPce/YMH4iIJVT8oUU1VS2cHe8nknP+UJh+8AhhZIVYAQ800CblvIeS6FmoNa9otA27U+cEO2OCztbC0SrP5HizXj7
+OBJ1B0AFKerH9xX7+He5uKe2Z/ea5OqP+IZc6p6WdG1+gm33chQUKj3wdkT3pC+ro7/Y2tv4gZvCZYOBN8hl9YHmILiWqF+4THo/6r4DEZikjhkr6sFf5L9x
+s0s7gjIkRFI5HEdnl6K6RB0EC8Lb6cx+UydP1FGBnUfBiXydFVaj0Gcnyr+seo3Pj90SjZccnEgGOzTTunm/g4BYcguEj6nCtKi07CGcj0xqRKrJCu19JKcB
+Eo00DbTrYLlR9Pgnl8qFOEhk5p899JzoPFQ+n1MycLG329r+Mg9hcGNpaWaji52Qoa3CazyDRu8KcKO+pRDMU4ZBX7cycmEFy/vgE+bc131ql2FLA8FDQD39
+bM87oja7CePd0wYS/13SPw7XIlWf2T4P/HZ0m7gYXRi5LEjOwODiNiYfvyUVEOYTOnpNHZDBN1AOPAsrMbS/2Thr1XFHhdIwTTAxMA0GCWCGSAFlAwQCAQUA
+BCApmI/I2/M8MGkqWp4YWqMKVRsk05W052ObNxSGusmJgQQUigaHvoq+lkBjaoCVyyyJcWNYi9kCAicQ
+''')
+
+android {
+    namespace = 'com.legionary.game'
+    compileSdk = 36
+    defaultConfig {
+        applicationId = 'com.legionary.game'
+        minSdk = 26
+        targetSdk = 36
+        versionCode = 1
+        versionName = '0.1'
+    }
+    signingConfigs {
+        sideload {
+            storeFile = testKey
+            storePassword = 'legionary'
+            keyAlias = 'test'
+            keyPassword = 'legionary'
+        }
+    }
+    buildTypes {
+        release { signingConfig = signingConfigs.sideload }
+    }
+    lint { checkReleaseBuilds = false }
+}
