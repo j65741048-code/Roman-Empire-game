@@ -3,12 +3,21 @@
 //
 // TO CHANGE HOW HE HANDLES: edit the numbers in Tuning.java just below, commit, and let it build again.
 
+// Build tools come from Google's copy of Maven Central first. Maven Central itself often answers GitHub with "429 Too Many Requests".
 buildscript {
-    repositories { google(); mavenCentral() }
+    repositories {
+        google()
+        maven { url = 'https://maven-central.storage-download.googleapis.com/maven2/' }
+        mavenCentral()
+    }
     dependencies { classpath 'com.android.tools.build:gradle:8.13.2' }
 }
 apply plugin: 'com.android.application'
-repositories { google(); mavenCentral() }          // the Android plugin fetches its packaging tool from here
+repositories {
+    google()
+    maven { url = 'https://maven-central.storage-download.googleapis.com/maven2/' }
+    mavenCentral()
+}
 
 def code = 'src/main/java/com/legionary/game/', res = 'src/main/res/', game = [:]
 
